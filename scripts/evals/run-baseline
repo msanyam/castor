@@ -9,26 +9,22 @@
 # Defaults to 3 trials. CASTOR_EVALS_DIR overrides the harness clone path
 # (default: <castor>/evals). Exit codes: 0 ok, 1 bad input or failed
 # preflight, 2 usage.
-
-# Paused 2026-11-08: a full baseline is projected at $30-70 on Bedrock, over
-# the $2 eval budget. Evals get revisited at the end of the castor work; to
-# re-enable, delete the shellcheck directive below and the echo/exit pair.
-# The directive silences the unreachable-code findings the early exit causes.
-# shellcheck disable=SC2317,SC2329
 set -euo pipefail
-
-echo "error: evals are paused; see the comment at the top of $0" >&2
-exit 1
 
 CASTOR_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 EVALS_DIR="${CASTOR_EVALS_DIR:-$CASTOR_ROOT/evals}"
 
-# Both models run on Bedrock Mantle. The region must match opus5_bedrock's in
-# evals/credentials.yaml.
-CREDENTIAL=opus5_bedrock
-GRADER_MODEL=anthropic.claude-sonnet-5
-MANTLE_REGION=us-east-1
-MANTLE_BASE_URL="https://bedrock-mantle.$MANTLE_REGION.api.aws/anthropic"
+# Both models run on the Claude subscription. The agent gets the
+# CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, and Gauntlet's grader
+# prefers that token over ANTHROPIC_API_KEY.
+CREDENTIAL=opus5_sub
+GRADER_MODEL=claude-sonnet-5
+
+# Run dirs live outside $HOME. Why: Claude Code loads CLAUDE.md, .claude/CLAUDE.md
+# and CLAUDE.local.md from every ancestor of the agent's cwd, so on 2026-11-08
+# runs under ~/.castor loaded the human's own ~/.claude/CLAUDE.md into the agent
+# under test and contaminated every result. No env override (YAGNI).
+RUNS_ROOT=/Users/Shared/castor-eval-runs
 
 usage() {
   sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -65,15 +61,24 @@ preflight() {
   [ -d "$EVALS_DIR" ] || die "evals dir not found: $EVALS_DIR (see AGENTS.md, Evals)"
   EVALS_DIR="$(cd "$EVALS_DIR" && pwd)"
   local cmd
-  for cmd in bun gauntlet claude tmux jq uv; do
+  for cmd in bun gauntlet claude tmux jq; do
     command -v "$cmd" > /dev/null 2>&1 || die "missing on PATH: $cmd (see AGENTS.md, Evals)"
   done
   # The harness launches whichever claude PATH resolves to. Why: on 2026-11-08
   # a Homebrew claude that hung at exec made a run indeterminate after 4.5
   # minutes of paid grader time.
   claude_responds || die "'$(command -v claude) --version' did not answer within 10s; put a working claude first on PATH"
-  # Fail on missing AWS credentials before creating anything.
-  mint_bedrock_key
+  oauth_token_configured || die "no CLAUDE_CODE_OAUTH_TOKEN in the environment or $EVALS_DIR/.env; run 'claude setup-token' (see AGENTS.md, Evals)"
+}
+
+# True when a subscription token is exported or set in evals/.env, which bun
+# loads for the harness (an exported value wins). Never print it. Why: on
+# 2026-11-08 evals/.env held a 7-character placeholder, which would have failed
+# only after staging, inside every run.
+oauth_token_configured() {
+  local token="${CLAUDE_CODE_OAUTH_TOKEN:-}"
+  [ -n "$token" ] || token="$(sed -n "s/^CLAUDE_CODE_OAUTH_TOKEN=[\"']\{0,1\}//p" "$EVALS_DIR/.env" 2> /dev/null | tail -n 1)"
+  [[ "$token" == sk-ant-oat* ]]
 }
 
 claude_responds() {
@@ -90,13 +95,47 @@ claude_responds() {
   return 1
 }
 
-# Set BEDROCK_KEY to a fresh 12-hour Bedrock API key from the AWS credential
-# chain (AWS_PROFILE picks the account). Minted per trial so a long run never
-# outlives its key. Never print it.
-mint_bedrock_key() {
-  BEDROCK_KEY="$("$CASTOR_ROOT/scripts/evals/bedrock-token" "$MANTLE_REGION")" ||
-    die "could not mint a Bedrock key from AWS profile '${AWS_PROFILE:-default}'${WORK:+ (work dir: $WORK)}"
-  [ -n "$BEDROCK_KEY" ] || die "bedrock-token printed nothing${WORK:+ (work dir: $WORK)}"
+# Print each existing CLAUDE.md, .claude/CLAUDE.md, .claude/rules (a directory)
+# and CLAUDE.local.md in <dir> and every ancestor up to /, nearest first. Walks
+# the path string, so <dir> need not exist; symlinks are not resolved. Always
+# returns 0. Why: Claude Code loads
+# these from every ancestor of the agent's cwd as project memory, and on
+# 2026-11-08 that put the human's ~/.claude/CLAUDE.md into the agent under test.
+ancestor_instruction_files() {
+  local d="$1" prefix parent
+  while :; do
+    prefix="${d%/}"
+    [ ! -e "$prefix/CLAUDE.md" ] || echo "$prefix/CLAUDE.md"
+    [ ! -e "$prefix/.claude/CLAUDE.md" ] || echo "$prefix/.claude/CLAUDE.md"
+    [ ! -d "$prefix/.claude/rules" ] || echo "$prefix/.claude/rules"
+    [ ! -e "$prefix/CLAUDE.local.md" ] || echo "$prefix/CLAUDE.local.md"
+    parent="$(dirname "$d")"
+    [ "$parent" != "$d" ] || break
+    d="$parent"
+  done
+}
+
+# Die if <dir> or any ancestor holds files Claude Code would load into the agent
+# under test. Why: see ancestor_instruction_files.
+refuse_instruction_files() {
+  local found
+  found="$(ancestor_instruction_files "$1")"
+  [ -z "$found" ] || die "Claude Code would load these into the agent under test; move or remove them: ${found//$'\n'/, }"
+}
+
+# Create the run root owned by you with mode 700, or die. Why: /Users/Shared is
+# world-writable (mode 1777), so another local user could pre-create the dir,
+# and transcripts can hold sensitive tool output. A symlink is refused because
+# it defeats both the ancestor walk (which does not resolve links) and the
+# ownership check (which follows them), e.g. a link into a dir under $HOME.
+prepare_runs_root() {
+  local root="$1"
+  refuse_instruction_files "$root"
+  [ ! -L "$root" ] || die "$root is a symlink; remove it"
+  # shellcheck disable=SC2174 # -m on the leaf only is the intent; /Users/Shared must keep its mode
+  mkdir -p -m 700 "$root"
+  [ -O "$root" ] || die "$root is not owned by you; remove it or fix its owner"
+  chmod 700 "$root"
 }
 
 # Set CASTOR_REV and PLUGIN_DIRTY. Each git call is its own assignment so a
@@ -187,24 +226,16 @@ need_number() {
 run_trial() {
   local t="$1" scen_args=()
   [ -z "$SCENARIOS" ] || scen_args=(--scenarios "$SCENARIOS")
+  # Why: /Users/Shared is world-writable and a run takes hours, so a CLAUDE.md
+  # planted mid-run would contaminate the remaining trials.
+  refuse_instruction_files "$WORK"
   echo "trial $t/$TRIALS: $WORK/trial-$t"
   if [ "$(uname)" = Darwin ]; then
     write_host_stats "$WORK/host-stats-$t.json"
     export QUORUM_HOST_STATS_PROBE_FIXTURE="$WORK/host-stats-$t.json"
   fi
-  mint_bedrock_key
   # bun loads evals/.env only from its cwd, and quorum resolves paths against it.
-  # Local run-all doesn't send the grader to Mantle by itself. The scoped mode
-  # makes the grader read only the QUORUM_GRADER_* names, so a stray host
-  # ANTHROPIC_API_KEY can't route it to the direct API. Mantle accepts the
-  # bearer as x-api-key (evals/src/credentials/resolve.ts, mantleGraderEnv).
-  # The key goes in the child's env, not argv, so ps doesn't show it.
-  (cd "$EVALS_DIR" && SUPERPOWERS_ROOT="$CASTOR_ROOT" \
-    AWS_BEARER_TOKEN_BEDROCK="$BEDROCK_KEY" \
-    QUORUM_GRADER_ANTHROPIC_API_KEY="$BEDROCK_KEY" \
-    QUORUM_GRADER_SOURCE_MODE=appliance-scoped \
-    QUORUM_GRADER_ANTHROPIC_BASE_URL="$MANTLE_BASE_URL" \
-    bun run quorum run-all \
+  (cd "$EVALS_DIR" && SUPERPOWERS_ROOT="$CASTOR_ROOT" bun run quorum run-all \
     --coding-agents claude --credentials "$CREDENTIAL" --grader-model "$GRADER_MODEL" \
     --tier sentinel \
     --scenarios-root "$WORK/scenarios" --out-root "$WORK/trial-$t" --jobs 2 \
@@ -255,9 +286,9 @@ main() {
   BASELINE="$CASTOR_ROOT/docs/evals/baseline-$DATE.md"
   # Refuse before creating anything: a refused run leaves no work dir behind.
   refuse_existing_baseline
+  prepare_runs_root "$RUNS_ROOT"
   # mkdir without -p on the leaf: two runs in the same second must not share a work dir.
-  mkdir -p "$HOME/.castor/eval-runs"
-  WORK="$HOME/.castor/eval-runs/$(date -u +%Y%m%dT%H%M%SZ)"
+  WORK="$RUNS_ROOT/$(date -u +%Y%m%dT%H%M%SZ)"
   mkdir "$WORK" || die "work dir already exists: $WORK"
   "$CASTOR_ROOT/scripts/evals/stage-scenarios" "$EVALS_DIR/scenarios" "$WORK/scenarios"
   snapshot_castor
@@ -273,4 +304,4 @@ main() {
   echo "$BASELINE"
 }
 
-main "$@"
+[[ "${BASH_SOURCE[0]}" != "$0" ]] || main "$@"

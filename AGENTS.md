@@ -60,9 +60,12 @@ bash tests/claude-code/test-executing-plans-scripts.sh
 bash tests/systematic-debugging/test-find-polluter.sh
 bash tests/writing-skills/test-render-graphs.sh
 bash tests/diagnose-castor/test-skill-structure.sh
-# bash tests/evals/test-stage-scenarios.sh      # paused with evals, see ## Evals
-# bash tests/evals/test-summarize-baseline.sh
+bash tests/evals/test-stage-scenarios.sh
+bash tests/evals/test-summarize-baseline.sh
+bash tests/evals/test-run-baseline-guard.sh
 ```
+
+`test-run-baseline-guard.sh` checks the run-root guard in `scripts/evals/run-baseline`. Why: the guard is the only thing stopping eval runs from loading the human's own `CLAUDE.md` again.
 
 The LLM-driven suites (`tests/claude-code/test-subagent-driven-development*.sh`, `tests/claude-code/test-worktree-native-preference.sh`, `tests/explicit-skill-requests`) run only on request. Why: they run real Claude sessions in permissive modes and take 3–30+ minutes each.
 
@@ -72,9 +75,6 @@ The `automated-issue-report` label must exist on msanyam/castor: `gh label creat
 
 ## Evals
 
-Paused on 2026-11-08. A full baseline is projected at $30–70 on Bedrock, over the $2 eval budget. `scripts/evals/run-baseline` exits early, and the section below is commented out until evals get revisited at the end of the castor work.
-
-<!--
 Behavioral evals run the upstream harness ([superpowers-evals](https://github.com/prime-radiant-inc/superpowers-evals), CLI `quorum`) against castor. The harness lives in `evals/` (gitignored clone, never edited; `git pull` updates it). Castor's own glue is `scripts/evals/`.
 
 One-time setup:
@@ -86,11 +86,11 @@ git clone https://github.com/prime-radiant-inc/superpowers-evals evals
 git clone https://github.com/prime-radiant-inc/gauntlet ~/.castor/gauntlet
 (cd ~/.castor/gauntlet && bun install --ignore-scripts && bun link)
 export PATH="$HOME/.bun/bin:$PATH"                 # add to your shell profile
-brew install uv                                    # runs scripts/evals/bedrock-token
-# AWS credentials: an AWS CLI profile with Bedrock access (AWS_PROFILE picks it)
+claude setup-token                                 # prints a subscription token
+# put it in evals/.env as CLAUDE_CODE_OAUTH_TOKEN=<token>, then: chmod 600 evals/.env
 ```
 
-`bun link` installs `gauntlet` into `~/.bun/bin`, which is not on PATH by default. Why: the runner's preflight fails on a missing `gauntlet` instead of fixing PATH for you, so a setup gap stays visible. Install Gauntlet with `--ignore-scripts`. Why: Gauntlet's `prepare` script runs `scripts/install-hooks.sh`, which writes a `bun run typecheck` pre-commit hook to `git rev-parse --git-path hooks`. With a global `core.hooksPath`, that resolves to the global hooks dir. The hook then overwrites the global pre-commit and blocks commits in every repo without a `typecheck` script. This happened on 2026-11-08. The runner mints a 12-hour Bedrock API key from your AWS profile before each trial (`scripts/evals/bedrock-token`, AWS's `aws-bedrock-token-generator`) and passes it in the run's environment, never in argv. The harness then writes it only to the run's private (0600) agent env file under `~/.castor/eval-runs/`. Why: the harness's Claude launcher clears the environment (`env -i`) and accepts only a Bedrock bearer key on Mantle, so `AWS_PROFILE` can't reach the agent directly. A key minted per trial can't expire partway through the run.
+`bun link` installs `gauntlet` into `~/.bun/bin`, which is not on PATH by default. Why: the runner's preflight fails on a missing `gauntlet` instead of fixing PATH for you, so a setup gap stays visible. Install Gauntlet with `--ignore-scripts`. Why: Gauntlet's `prepare` script runs `scripts/install-hooks.sh`, which writes a `bun run typecheck` pre-commit hook to `git rev-parse --git-path hooks`. With a global `core.hooksPath`, that resolves to the global hooks dir. The hook then overwrites the global pre-commit and blocks commits in every repo without a `typecheck` script. This happened on 2026-11-08. Keep the token in `evals/.env`, not in your shell profile or on a command line. Why: bun loads that file for the harness, it sits inside the gitignored clone so it can't be committed, and `chmod 600` keeps other local users out. The runner's preflight checks that a token is set (exported or in `evals/.env`, an exported value wins) without printing it. Why: on 2026-11-08 the file held a placeholder, which would have failed inside every run instead of before the first.
 
 Run the baseline from the repo root:
 
@@ -99,14 +99,12 @@ scripts/evals/run-baseline                                       # sentinel tier
 scripts/evals/run-baseline --scenarios triggering-writing-plans --trials 1   # smoke run
 ```
 
-Fixed (no flag overrides them): agent `claude`, credential `opus5_bedrock` (Opus 5 on Bedrock Mantle, `us-east-1`), grader `anthropic.claude-sonnet-5` on the same Mantle endpoint, tier `sentinel`, `--jobs 2`. The runner gives the agent the minted key as `AWS_BEARER_TOKEN_BEDROCK` and gives the grader the same key as `QUORUM_GRADER_ANTHROPIC_API_KEY`. It also sets `QUORUM_GRADER_SOURCE_MODE=appliance-scoped` and the Mantle base URL, so the grader reads only that name. Why: local `run-all` does not send the grader to Mantle on its own, and scoped mode stops a stray `ANTHROPIC_API_KEY` from sending it to the direct API. The runner stages the scenarios with `superpowers:<skill>` rewritten to `castor:<skill>` in each scenario's checks and story. Why: native `Skill` calls match by exact name, so unrewritten checks fail against castor. Run dirs (transcripts, verdicts) go to `~/.castor/eval-runs/<stamp>/`. Why: the repo is public and transcripts can hold sensitive tool output. Only the summary, `docs/evals/baseline-<date>.md` (scenario names and counts), enters the repo. A smoke run writes that file too, and the runner refuses to overwrite an existing one (it checks before the first trial). Why: a same-day smoke run would otherwise replace the committed baseline. Move or delete the smoke file before the real run.
+Fixed (no flag overrides them): agent `claude`, credential `opus5_sub` (Opus 5 on the Claude subscription), grader `claude-sonnet-5`, tier `sentinel`, `--jobs 2`. The harness hands the agent only `CLAUDE_CODE_OAUTH_TOKEN` (`evals/src/credentials/scope.ts`, `claudeOAuth`), and Gauntlet's grader prefers that token over `ANTHROPIC_API_KEY` (`evals/src/runner/gauntlet-env.ts`). So both models run on the subscription, and a stray `ANTHROPIC_API_KEY` in your shell isn't used. The runner stages the scenarios with `superpowers:<skill>` rewritten to `castor:<skill>` in each scenario's checks and story. Why: native `Skill` calls match by exact name, so unrewritten checks fail against castor. Run dirs (transcripts, verdicts) go to `/Users/Shared/castor-eval-runs/<stamp>/`, created mode 700 if absent; if it exists, the runner requires you own it, refuses a symlink, and forces 700. Why: the repo is public and transcripts can hold sensitive tool output. The root is outside `$HOME`. Why: Claude Code loads `CLAUDE.md`, `.claude/CLAUDE.md`, `.claude/rules/` and `CLAUDE.local.md` from every ancestor of the agent's cwd, and on 2026-11-08 runs under `~` loaded the human's own `~/.claude/CLAUDE.md` into the agent under test. The runner refuses to start if the run root or any ancestor holds one of those, and re-checks before each trial. Only the summary, `docs/evals/baseline-<date>.md` (scenario names and counts), enters the repo. A smoke run writes that file too, and the runner refuses to overwrite an existing one (it checks before the first trial). Why: a same-day smoke run would otherwise replace the committed baseline. Move or delete the smoke file before the real run.
 
-- Both models bill to the AWS account of the active profile. Why: the human moved the baseline to Bedrock on 2026-11-08, after `claude setup-token` failed on their account, and asked for profile auth.
+- Both models draw on the subscription's usage limits, not per-token billing; the `$` figures `quorum` prints are list-price estimates. Why: on 2026-11-08 the human capped eval cash spend at $2, which a Bedrock baseline (projected $30–70) would exceed, and moved evals to the subscription.
 - The agent under test runs with `--dangerously-skip-permissions` in a throwaway `$HOME`; run it only on a machine where you accept that. Why: nothing else isolates it on a native host.
 - Don't edit `skills/`, `hooks/` or `.claude-plugin/` while a baseline runs. Why: the worktree is the live plugin for the whole run, and a mid-run edit makes the numbers describe no single revision. The runner re-checks HEAD and those paths after the last trial and marks the baseline `dirty: yes` if they changed.
 - Stop a run with Ctrl-C in its terminal, not `kill` on the runner. Why: bash defers the runner's trap until the foreground trial exits, so a plain `kill` leaves the current trial running and spending. After a stop, a new run refuses for about 150 seconds on the harness's live-spend lock (`~/.quorum/live-spend.lock.d`). Why: the harness reclaims a dead run's lock only once its heartbeat is stale (5 × 30 s, `evals/src/campaign/locks.ts`).
-- Check `AWS_PROFILE` before a run. Why: the minted key carries that profile's account and permissions, so the run bills whichever account it names.
--->
 
 ## Design docs
 
