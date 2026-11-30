@@ -15,6 +15,8 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 
 | Skill | When it applies |
 |---|---|
+| `castor:implement-feature` | Before any code change (a feature, a fix, or a refactor): sizes the task and routes it. |
+| `castor:spec-review` | A spec, plan, or design doc needs an independent review, on its own or against its implementation. |
 | `castor:brainstorming` | Before any creative work: turn an idea into a design. |
 | `castor:writing-plans` | A spec exists and a multi-step task needs a plan. |
 | `castor:executing-plans` | Execute a plan yourself in the current session. |
@@ -29,6 +31,13 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `castor:finishing-a-development-branch` | Implementation is done and tests pass; decide how to integrate. |
 | `castor:writing-skills` | Creating or editing skills. |
 | `castor:using-superpowers` | The bootstrap that teaches the session to find and use skills. |
+
+**Agents** (dispatched by the skills above, not invoked directly):
+
+| Agent | What it does |
+|---|---|
+| `spec-reviewer` | Reviews a spec or plan, alone or against its implementation, and cuts the work to the least code that satisfies it. |
+| `lld-reviewer` | Reviews a plan's low-level design (file tree, call stacks, contracts, slices) before code is written. |
 
 **Diagnosis:** `/castor:diagnose-castor` explains why a castor session went wrong (repeated work, ignored plans, a skill that did not fire, cost) and can build a bug report for the maintainers.
 
@@ -105,6 +114,7 @@ Layout:
 .claude-plugin/plugin.json        plugin manifest (name = command prefix)
 .claude-plugin/marketplace.json   makes this repo installable as a marketplace
 skills/<name>/SKILL.md            one directory per skill
+agents/<name>.md                  one file per agent
 ```
 
 Contributor rules, upstream merge steps, and tests are in `AGENTS.md`.

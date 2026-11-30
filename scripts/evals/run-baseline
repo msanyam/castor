@@ -144,7 +144,7 @@ snapshot_castor() {
   local porcelain
   CASTOR_REV="$(git -C "$CASTOR_ROOT" rev-parse HEAD)" || die "git rev-parse HEAD failed in $CASTOR_ROOT (work dir: $WORK)"
   [ -n "$CASTOR_REV" ] || die "git rev-parse HEAD returned nothing in $CASTOR_ROOT (work dir: $WORK)"
-  porcelain="$(git -C "$CASTOR_ROOT" status --porcelain -- skills hooks .claude-plugin)" || die "git status failed in $CASTOR_ROOT (work dir: $WORK)"
+  porcelain="$(git -C "$CASTOR_ROOT" status --porcelain -- skills agents hooks .claude-plugin)" || die "git status failed in $CASTOR_ROOT (work dir: $WORK)"
   PLUGIN_DIRTY=false
   [ -z "$porcelain" ] || PLUGIN_DIRTY=true
 }
@@ -250,7 +250,7 @@ check_drift() {
   if [ "$CASTOR_REV" != "$start_rev" ] || [ "$PLUGIN_DIRTY" = true ]; then
     jq '.castor_dirty = true' "$WORK/meta.json" > "$WORK/meta.json.tmp"
     mv "$WORK/meta.json.tmp" "$WORK/meta.json"
-    echo "warning: castor changed during the run (HEAD or skills/hooks/.claude-plugin); baseline marked dirty" >&2
+    echo "warning: castor changed during the run (HEAD or skills/agents/hooks/.claude-plugin); baseline marked dirty" >&2
   fi
 }
 

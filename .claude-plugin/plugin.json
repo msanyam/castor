@@ -1,7 +1,7 @@
 {
   "name": "castor",
   "description": "Feature-building workflow for existing codebases (brainstorm, plan, TDD, debug, review) plus git maintenance skills. Built on superpowers.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "msanyam"
   },

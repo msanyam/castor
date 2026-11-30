@@ -186,6 +186,16 @@ assert_command_output \
     CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
     bash "$HOOK_UNDER_TEST"
 
+route_home="$(make_home implement-feature-route)"
+assert_command_output \
+    "SessionStart routes code changes to castor:implement-feature" \
+    "nested" \
+    $'Skill references written as superpowers:<name> mean castor:<name>.\n\nBefore any code change (a feature, a fix, or a refactor), invoke castor:implement-feature first. It sizes the task and routes it.' \
+    "" \
+    "$route_home" \
+    CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
+    bash "$HOOK_UNDER_TEST"
+
 wrapper_home="$(make_home run-hook-wrapper)"
 assert_command_output \
     "run-hook.cmd wrapper dispatches to the named session-start script" \

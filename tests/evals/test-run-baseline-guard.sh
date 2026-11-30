@@ -524,6 +524,37 @@ test_run_baseline_bad_flag_exits_2_before_any_work() {
     assert_exit "executing the script with --nope exits 2 (usage)" badflag 2
 }
 
+# snapshot_castor must see uncommitted files under agents/. Why: --plugin-dir
+# loads agents/, so an edit there during a baseline would otherwise be recorded
+# as castor_dirty=false (spec 3.2.4). A clean repo is checked first so the
+# dirty result can only come from the agents/ file.
+test_snapshot_castor_dirty_agents_file_marks_dirty() {
+    local root
+    local repo
+    root="$(new_root snap_agents)"
+    repo="$root/repo"
+    mkdir -p "$repo"
+    git -C "$repo" init -q
+    git -C "$repo" config user.email "test@example.invalid"
+    git -C "$repo" config user.name "test"
+    git -C "$repo" config commit.gpgsign false
+    printf 'x\n' >"$repo/seed.txt"
+    git -C "$repo" add seed.txt
+    git -C "$repo" commit -q -m "seed"
+
+    run_in_sourced snap_clean \
+        'CASTOR_ROOT="$2"; snapshot_castor; echo "PLUGIN_DIRTY=$PLUGIN_DIRTY"' "$repo"
+    assert_exit "snapshot_castor on a clean repo exits 0" snap_clean 0
+    assert_true "a clean repo reports PLUGIN_DIRTY=false" \
+        grep -Fqx "PLUGIN_DIRTY=false" "$OUT_DIR/snap_clean.out"
+
+    touch_file "$repo/agents/x.md"
+    run_in_sourced snap_agents \
+        'CASTOR_ROOT="$2"; snapshot_castor; echo "PLUGIN_DIRTY=$PLUGIN_DIRTY"' "$repo"
+    assert_exit "snapshot_castor with an uncommitted agents/x.md exits 0" snap_agents 0
+    assert_true "an uncommitted agents/x.md reports PLUGIN_DIRTY=true" \
+        grep -Fqx "PLUGIN_DIRTY=true" "$OUT_DIR/snap_agents.out"
+}
 echo "run-baseline guard tests"
 
 test_ancestor_instruction_files_empty_tree_prints_nothing
@@ -547,6 +578,7 @@ test_refuse_instruction_files_files_present_exits_1_naming_them
 test_refuse_instruction_files_none_present_exits_0_silently
 test_run_baseline_bad_flag_exits_2_before_any_work
 test_source_run_baseline_prints_nothing_and_creates_no_eval_runs_dir
+test_snapshot_castor_dirty_agents_file_marks_dirty
 
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "STATUS: FAILED ($FAILURES failure(s))"

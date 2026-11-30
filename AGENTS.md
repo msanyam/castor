@@ -63,6 +63,7 @@ bash tests/diagnose-castor/test-skill-structure.sh
 bash tests/evals/test-stage-scenarios.sh
 bash tests/evals/test-summarize-baseline.sh
 bash tests/evals/test-run-baseline-guard.sh
+bash tests/castor/test-skills-and-agents.sh
 ```
 
 `test-run-baseline-guard.sh` checks the run-root guard in `scripts/evals/run-baseline`. Why: the guard is the only thing stopping eval runs from loading the human's own `CLAUDE.md` again.
@@ -103,7 +104,7 @@ Fixed (no flag overrides them): agent `claude`, credential `opus5_sub` (Opus 5 o
 
 - Both models draw on the subscription's usage limits, not per-token billing; the `$` figures `quorum` prints are list-price estimates. Why: on 2026-11-08 the human capped eval cash spend at $2, which a Bedrock baseline (projected $30–70) would exceed, and moved evals to the subscription.
 - The agent under test runs with `--dangerously-skip-permissions` in a throwaway `$HOME`; run it only on a machine where you accept that. Why: nothing else isolates it on a native host.
-- Don't edit `skills/`, `hooks/` or `.claude-plugin/` while a baseline runs. Why: the worktree is the live plugin for the whole run, and a mid-run edit makes the numbers describe no single revision. The runner re-checks HEAD and those paths after the last trial and marks the baseline `dirty: yes` if they changed.
+- Don't edit `skills/`, `agents/`, `hooks/` or `.claude-plugin/` while a baseline runs. Why: the worktree is the live plugin for the whole run, and a mid-run edit makes the numbers describe no single revision. The runner re-checks HEAD and those paths after the last trial and marks the baseline `dirty: yes` if they changed.
 - Stop a run with Ctrl-C in its terminal, not `kill` on the runner. Why: bash defers the runner's trap until the foreground trial exits, so a plain `kill` leaves the current trial running and spending. After a stop, a new run refuses for about 150 seconds on the harness's live-spend lock (`~/.quorum/live-spend.lock.d`). Why: the harness reclaims a dead run's lock only once its heartbeat is stale (5 × 30 s, `evals/src/campaign/locks.ts`).
 
 ## Design docs
