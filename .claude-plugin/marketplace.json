@@ -10,8 +10,8 @@
     {
       "name": "castor",
       "source": "./",
-      "description": "Feature-building workflow for existing codebases (brainstorm, plan, TDD, debug, review) plus git maintenance skills. Built on superpowers.",
-      "version": "0.3.0"
+      "description": "Feature-building workflow for existing codebases (brainstorm, plan, TDD, debug, review) plus git maintenance skills.",
+      "version": "0.7.0"
     }
   ]
 }

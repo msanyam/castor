@@ -19,9 +19,7 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `castor:spec-review` | A spec, plan, or design doc needs an independent review, on its own or against its implementation. |
 | `castor:brainstorming` | Before any creative work: turn an idea into a design. |
 | `castor:writing-plans` | A spec exists and a multi-step task needs a plan. |
-| `castor:executing-plans` | Execute a plan yourself in the current session. |
 | `castor:subagent-driven-development` | Execute a plan with independent tasks via subagents. |
-| `castor:dispatching-parallel-agents` | Two or more independent tasks with no shared state. |
 | `castor:test-driven-development` | Any feature or bugfix, before writing implementation code. |
 | `castor:systematic-debugging` | Any bug, test failure, or unexpected behavior. |
 | `castor:verification-before-completion` | Before claiming work is done, fixed, or passing. |
@@ -31,6 +29,14 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `castor:finishing-a-development-branch` | Implementation is done and tests pass; decide how to integrate. |
 | `castor:writing-skills` | Creating or editing skills. |
 | `castor:using-superpowers` | The bootstrap that teaches the session to find and use skills. |
+| `castor:castor-init` | A repo has no `.claude/castor.yaml` yet, or you want to create or regenerate it. |
+| `castor:commit` | Commit changes only; it does not push or open a PR. |
+| `castor:share-pr` | The work is done and you want a pull request opened or refreshed for the current branch; it does not commit. |
+| `castor:worktree` | `/castor:worktree`: create a project worktree under `.worktrees/` seeded with the gitignored files and dependencies named in `.claude/castor.yaml`, or re-seed one. |
+| `castor:code-review` | `/castor:code-review`: a local review of the current checkout's changes against the base branch, printed in the terminal. |
+| `castor:pr-review` | `/castor:pr-review <PR_NUMBER>`: review a GitHub pull request and post one formal review with inline comments. |
+| `castor:resolve-pr-comments` | A pull request has AI review comments that need triage. |
+| `castor:improve-agents` | `/castor:improve-agents`: turn human feedback on agent-written work into small, evidence-backed edits to the repo's agents, skills and guidelines, then open a draft PR after you approve the push. |
 
 **Agents** (dispatched by the skills above, not invoked directly):
 
@@ -38,10 +44,17 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 |---|---|
 | `spec-reviewer` | Reviews a spec or plan, alone or against its implementation, and cuts the work to the least code that satisfies it. |
 | `lld-reviewer` | Reviews a plan's low-level design (file tree, call stacks, contracts, slices) before code is written. |
+| `code-reviewer` | Fully reviews a change before merge: picks reviewers for the diff, runs them in parallel and returns merged findings (`local` or `pr=<n>`). |
+| `code-writer` | Writes implementation code from a spec and frozen contracts, in parallel with the tests that check it. |
+| `test-writer` | Writes unit tests from a behavior spec, in parallel with the code that satisfies it. |
+| `lld-writer` | Writes a low-level design (file tree, call stacks, contracts, slices) before code exists, or maps one from existing code. |
+| `hld-writer` | Writes a one-screen high-level design (problem, goals, architecture diagram), before code exists or from existing code. |
+| `work-manager` | Builds one slice of an approved plan: sizes it, runs the test-writer and writer pairs in parallel, reviews each task and returns a slice report. |
+| `agents-improver` | Turns human feedback on agent-written work into small, evidence-backed rule edits in a worktree; it never commits or pushes. |
 
 **Diagnosis:** `/castor:diagnose-castor` explains why a castor session went wrong (repeated work, ignored plans, a skill that did not fire, cost) and can build a bug report for the maintainers.
 
-If superpowers is installed, disable it: both plugins inject the same bootstrap.
+If superpowers is installed, disable it: both plugins inject the same bootstrap. See [docs/migration.md](docs/migration.md) for the steps to move over.
 
 ## Install
 
@@ -115,6 +128,7 @@ Layout:
 .claude-plugin/marketplace.json   makes this repo installable as a marketplace
 skills/<name>/SKILL.md            one directory per skill
 agents/<name>.md                  one file per agent
+shared/                           files read by more than one skill or agent (manifest reader, rubrics)
 ```
 
 Contributor rules, upstream merge steps, and tests are in `AGENTS.md`.
@@ -128,4 +142,4 @@ To release, bump `version` in both `plugin.json` and `marketplace.json` (`claude
 - Remote deletes need their own confirmation and cover only your own branches.
 - If your permission rules deny a delete (for example `git branch -d`), the skill stops and prints the commands for you to run instead of working around the denial.
 
-Built on [superpowers](https://github.com/obra/superpowers) by Jesse Vincent, MIT; see LICENSE.
+Includes content from [superpowers](https://github.com/obra/superpowers) by Jesse Vincent, MIT; see LICENSE.

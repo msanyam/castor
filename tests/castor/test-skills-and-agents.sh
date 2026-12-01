@@ -363,6 +363,25 @@ else
   fail "shared/lld-rubric.md has exactly $RUBRIC_COUNT_EXPECTED rubric items (found ${rubric_count:-none})"
 fi
 
+# --- C8 absence checks: every path the Phase 7 cut deletes stays deleted ----
+# Spec §4.11 marks each of these delete.
+for rel in \
+    tests/claude-code/test-executing-plans-scripts.sh \
+    skills/executing-plans \
+    skills/dispatching-parallel-agents \
+    skills/using-superpowers/references/codex-tools.md \
+    skills/using-superpowers/references/gemini-tools.md \
+    skills/using-superpowers/references/pi-tools.md \
+    skills/using-superpowers/references/antigravity-tools.md \
+    skills/using-superpowers/references/hermes-tools.md \
+    skills/using-superpowers/references/muse-tools.md; do
+  if [ ! -e "$REPO_ROOT/$rel" ]; then
+    pass "$rel is deleted"
+  else
+    fail "$rel is deleted"
+  fi
+done
+
 # --- bad-plan fixture: the Slice 2 Try-it needs it to trigger findings -----
 # Not under skills/ or agents/, so check 10 does not scan it; leak-check it here.
 if [ -f "$FIXTURE" ]; then

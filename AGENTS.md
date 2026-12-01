@@ -26,7 +26,7 @@ git fetch superpowers
 git merge superpowers/main
 ```
 
-Upstream files castor edits in place: hooks/session-start, skills/brainstorming/scripts/server.cjs, tests/brainstorm-server/branding.test.js, tests/hooks/test-session-start.sh, tests/claude-code/run-skill-tests.sh, skills/diagnose-castor/**, tests/diagnose-castor/**, `.github/ISSUE_TEMPLATE/diagnosis_report.md`, `.gitignore`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, README.md, AGENTS.md.
+Upstream files castor edits in place: hooks/session-start, skills/brainstorming/scripts/server.cjs, skills/using-superpowers/SKILL.md, skills/writing-plans/SKILL.md, skills/writing-skills/SKILL.md, skills/subagent-driven-development/SKILL.md, tests/brainstorm-server/branding.test.js, tests/hooks/test-session-start.sh, tests/claude-code/run-skill-tests.sh, skills/diagnose-castor/**, tests/diagnose-castor/**, `.github/ISSUE_TEMPLATE/diagnosis_report.md`, `.gitignore`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, README.md, AGENTS.md.
 
 Conflict rules:
 
@@ -56,7 +56,6 @@ bash tests/hooks/test-session-start.sh
 bash tests/hooks/test-run-hook-cmd-windows.sh
 bash tests/shell-lint/test-lint-shell.sh
 bash tests/claude-code/test-sdd-workspace.sh
-bash tests/claude-code/test-executing-plans-scripts.sh
 bash tests/systematic-debugging/test-find-polluter.sh
 bash tests/writing-skills/test-render-graphs.sh
 bash tests/diagnose-castor/test-skill-structure.sh
@@ -64,9 +63,12 @@ bash tests/evals/test-stage-scenarios.sh
 bash tests/evals/test-summarize-baseline.sh
 bash tests/evals/test-run-baseline-guard.sh
 bash tests/castor/test-skills-and-agents.sh
+bash tests/castor/test-castor-config.sh
+bash tests/castor/test-worktree-scripts.sh
+bash tests/castor/test-contract.sh
 ```
 
-`test-run-baseline-guard.sh` checks the run-root guard in `scripts/evals/run-baseline`. Why: the guard is the only thing stopping eval runs from loading the human's own `CLAUDE.md` again.
+`test-run-baseline-guard.sh` checks the run-root guard in `scripts/evals/run-baseline` and that a dirty `shared/` marks the run dirty. Why: the guard is the only thing stopping eval runs from loading the human's own `CLAUDE.md` again.
 
 The LLM-driven suites (`tests/claude-code/test-subagent-driven-development*.sh`, `tests/claude-code/test-worktree-native-preference.sh`, `tests/explicit-skill-requests`) run only on request. Why: they run real Claude sessions in permissive modes and take 3–30+ minutes each.
 
@@ -104,7 +106,7 @@ Fixed (no flag overrides them): agent `claude`, credential `opus5_sub` (Opus 5 o
 
 - Both models draw on the subscription's usage limits, not per-token billing; the `$` figures `quorum` prints are list-price estimates. Why: on 2026-11-08 the human capped eval cash spend at $2, which a Bedrock baseline (projected $30–70) would exceed, and moved evals to the subscription.
 - The agent under test runs with `--dangerously-skip-permissions` in a throwaway `$HOME`; run it only on a machine where you accept that. Why: nothing else isolates it on a native host.
-- Don't edit `skills/`, `agents/`, `hooks/` or `.claude-plugin/` while a baseline runs. Why: the worktree is the live plugin for the whole run, and a mid-run edit makes the numbers describe no single revision. The runner re-checks HEAD and those paths after the last trial and marks the baseline `dirty: yes` if they changed.
+- Don't edit `skills/`, `agents/`, `shared/`, `hooks/` or `.claude-plugin/` while a baseline runs. Why: the worktree is the live plugin for the whole run, and a mid-run edit makes the numbers describe no single revision. The runner re-checks HEAD and those paths after the last trial and marks the baseline `dirty: yes` if they changed.
 - Stop a run with Ctrl-C in its terminal, not `kill` on the runner. Why: bash defers the runner's trap until the foreground trial exits, so a plain `kill` leaves the current trial running and spending. After a stop, a new run refuses for about 150 seconds on the harness's live-spend lock (`~/.quorum/live-spend.lock.d`). Why: the harness reclaims a dead run's lock only once its heartbeat is stale (5 × 30 s, `evals/src/campaign/locks.ts`).
 
 ## Design docs
