@@ -10,13 +10,31 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 AGENTS_DIR="$REPO_ROOT/agents"
 LLD="$AGENTS_DIR/lld-reviewer.md"
+# Rubric files whose item lines are checked (11-13). Why: D4 moved the rubric out of
+# lld-reviewer so lld-writer reads the same items.
+RUBRICS="shared/lld-rubric.md"
 
-SKILLS="implement-feature spec-review"
+SKILLS="implement-feature spec-review castor-init worktree code-review commit share-pr pr-review resolve-pr-comments"
+# Skills only the human invokes; each must set disable-model-invocation: true.
+# Why: D7, so a model never runs a skill that writes the manifest or creates worktrees on its own.
+USER_ONLY_SKILLS="castor-init worktree code-review pr-review"
 FIXTURE="$SCRIPT_DIR/fixtures/bad-plan.md"
 
 SKILL_BYTES_MAX=9216
 DESCRIPTION_CHARS_MAX=1024
-REVIEWER_BYTES_MAX=16384
+AGENT_BYTES_MAX=16384
+# Agents allowed Write/Edit (WRITE_AGENTS) or Agent (ORCHESTRATORS); every other
+# agent must have neither. Why: a reviewer that can edit or spawn can change what
+# it judges. agents-improver and code-reviewer join at their own slices' Reconcile.
+WRITE_AGENTS="test-writer code-writer"
+ORCHESTRATORS="work-manager code-reviewer"
+# Agents that must name their own convention file within the first 20 body
+# lines. Later slices append lld-reviewer, lld-writer and the rest. Why: C4, so a
+# repo can add per-agent conventions without editing the plugin.
+CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer"
+# Paths that must stay free of local paths and emails; absent paths are skipped.
+# Why: the repo is public.
+LEAK_PATHS="skills/implement-feature skills/spec-review skills/castor-init skills/worktree skills/code-review skills/pr-review skills/commit skills/share-pr skills/resolve-pr-comments skills/improve-agents agents shared docs/contract.md docs/migration.md tests/castor/fixtures"
 RUBRIC_RE='^- \*\*lld\.(tree|stack|sig|slice)-[a-z0-9-]+\*\* \((BLOCKER|WARNING|SUGGESTION)\)'
 LEAK_RE='/Users/|/home/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 
@@ -99,6 +117,20 @@ for name in $SKILLS; do
   fi
 done
 
+# --- user-only skills: disable-model-invocation (D7) ----------------------
+for name in $USER_ONLY_SKILLS; do
+  skill_md="$REPO_ROOT/skills/$name/SKILL.md"
+  if [ ! -f "$skill_md" ]; then
+    fail "skills/$name sets disable-model-invocation: true (file missing)"
+    continue
+  fi
+  if frontmatter_of "$skill_md" | grep -qE '^disable-model-invocation:[ ]*true[ ]*$'; then
+    pass "skills/$name sets disable-model-invocation: true"
+  else
+    fail "skills/$name sets disable-model-invocation: true"
+  fi
+done
+
 # --- agents: checks 4-7 ---------------------------------------------------
 agent_count=0
 for agent_md in "$AGENTS_DIR"/*.md; do
@@ -137,28 +169,52 @@ for agent_md in "$AGENTS_DIR"/*.md; do
   fi
 
   tools="$(fm_value "$fm" tools)"
-  if printf '%s' "$tools" | grep -qE '(^|[^A-Za-z])(Write|Edit)([^A-Za-z]|$)'; then
-    fail "agents/$base.md tools has neither Write nor Edit (tools: $tools)"
-  else
-    pass "agents/$base.md tools has neither Write nor Edit"
-  fi
+  has_write=0
+  has_agent=0
+  printf '%s' "$tools" | grep -qE '(^|[^A-Za-z])(Write|Edit)([^A-Za-z]|$)' && has_write=1
+  printf '%s' "$tools" | grep -qE '(^|[^A-Za-z])Agent([^A-Za-z]|$)' && has_agent=1
+  case " $WRITE_AGENTS " in
+    *" $base "*)
+      if [ "$has_write" -eq 1 ]; then
+        pass "agents/$base.md is a write agent and has Write/Edit"
+      else
+        fail "agents/$base.md is a write agent and has Write/Edit (tools: $tools)"
+      fi ;;
+    *)
+      if [ "$has_write" -eq 0 ]; then
+        pass "agents/$base.md tools has neither Write nor Edit"
+      else
+        fail "agents/$base.md tools has neither Write nor Edit (tools: $tools)"
+      fi ;;
+  esac
+  case " $ORCHESTRATORS " in
+    *" $base "*)
+      if [ "$has_agent" -eq 1 ]; then
+        pass "agents/$base.md is an orchestrator and has Agent"
+      else
+        fail "agents/$base.md is an orchestrator and has Agent (tools: $tools)"
+      fi ;;
+    *)
+      if [ "$has_agent" -eq 0 ]; then
+        pass "agents/$base.md tools does not include Agent"
+      else
+        fail "agents/$base.md tools does not include Agent (tools: $tools)"
+      fi ;;
+  esac
 done
 if [ "$agent_count" -eq 0 ]; then
   fail "agents/*.md has at least one agent"
 fi
 
-# --- reviewer size budgets: check 8 ----------------------------------------
-for reviewer in lld-reviewer spec-reviewer; do
-  f="$AGENTS_DIR/$reviewer.md"
-  if [ ! -f "$f" ]; then
-    fail "agents/$reviewer.md within $REVIEWER_BYTES_MAX bytes (file missing)"
-    continue
-  fi
-  size="$(byte_size "$f")"
-  if [ "$size" -le "$REVIEWER_BYTES_MAX" ]; then
-    pass "agents/$reviewer.md within $REVIEWER_BYTES_MAX bytes ($size)"
+# --- agent size budget: check 8 (D24: one cap for every agent) -------------
+for agent_md in "$AGENTS_DIR"/*.md; do
+  [ -f "$agent_md" ] || continue
+  base="$(basename "$agent_md" .md)"
+  size="$(byte_size "$agent_md")"
+  if [ "$size" -le "$AGENT_BYTES_MAX" ]; then
+    pass "agents/$base.md within $AGENT_BYTES_MAX bytes ($size)"
   else
-    fail "agents/$reviewer.md within $REVIEWER_BYTES_MAX bytes ($size)"
+    fail "agents/$base.md within $AGENT_BYTES_MAX bytes ($size)"
   fi
 done
 
@@ -189,44 +245,122 @@ else
   fail "no /Users/, /home/ or email address in skills and agents (no files found)"
 fi
 
-# --- lld-reviewer rubric: checks 11-13 -------------------------------------
+# --- convention file named in the first 20 body lines (C4) -----------------
+for base in $CONVENTION_AGENTS; do
+  f="$AGENTS_DIR/$base.md"
+  if [ ! -f "$f" ]; then
+    fail "agents/$base.md names .claude/castor/$base.md in its first 20 body lines (file missing)"
+    continue
+  fi
+  # Body = everything after the closing '---' of the frontmatter.
+  if awk 'NR==1{next} !b && $0=="---"{b=1; next} b{n++; if(n<=20) print}' "$f" \
+      | grep -qF ".claude/castor/$base.md"; then
+    pass "agents/$base.md names .claude/castor/$base.md in its first 20 body lines"
+  else
+    fail "agents/$base.md names .claude/castor/$base.md in its first 20 body lines"
+  fi
+done
+
+# --- leak scan over LEAK_PATHS: absent paths are skipped --------------------
+leak_targets=()
+for p in $LEAK_PATHS; do
+  [ -e "$REPO_ROOT/$p" ] && leak_targets+=("$REPO_ROOT/$p")
+done
+if [ "${#leak_targets[@]}" -gt 0 ]; then
+  leak_files=()
+  while IFS= read -r f; do leak_files+=("$f"); done < <(find "${leak_targets[@]}" -type f | sort)
+  if [ "${#leak_files[@]}" -gt 0 ]; then
+    leak_check "no /Users/, /home/ or email address under LEAK_PATHS" "${leak_files[@]}"
+  fi
+fi
+
+# --- rubric files: checks 11-13 ---------------------------------------------
+for rel in $RUBRICS; do
+  rf="$REPO_ROOT/$rel"
+  if [ -f "$rf" ]; then
+    items="$(grep -n '^- \*\*lld\.' "$rf" || true)"
+    if [ -n "$items" ]; then
+      pass "$rel has rubric item lines"
+    else
+      fail "$rel has rubric item lines"
+    fi
+
+    malformed="$(printf '%s\n' "$items" | grep -v '^$' | grep -vE "^[0-9]+:${RUBRIC_RE#^}" || true)"
+    if [ -z "$malformed" ]; then
+      pass "$rel: every rubric item line matches the item format"
+    else
+      fail "$rel: every rubric item line matches the item format"
+      printf '%s\n' "$malformed" | head -10 | sed 's/^/    /'
+    fi
+
+    ids="$(printf '%s\n' "$items" | grep -v '^$' | sed -E 's/^[0-9]+:- \*\*(lld\.[^*]*)\*\*.*/\1/')"
+    dupes="$(printf '%s\n' "$ids" | grep -v '^$' | sort | uniq -d || true)"
+    if [ -z "$dupes" ]; then
+      pass "$rel: rubric ids are unique"
+    else
+      fail "$rel: rubric ids are unique"
+      printf '%s\n' "$dupes" | sed 's/^/    duplicate: /'
+    fi
+
+    no_why="$(printf '%s\n' "$items" | grep -v '^$' | grep -v 'Why:' || true)"
+    if [ -z "$no_why" ]; then
+      pass "$rel: every rubric item line contains 'Why:'"
+    else
+      fail "$rel: every rubric item line contains 'Why:'"
+      printf '%s\n' "$no_why" | head -10 | sed 's/^/    /'
+    fi
+  else
+    fail "$rel has rubric item lines (file missing)"
+    fail "$rel: every rubric item line matches the item format (file missing)"
+    fail "$rel: rubric ids are unique (file missing)"
+    fail "$rel: every rubric item line contains 'Why:' (file missing)"
+  fi
+done
+
+# lld-reviewer reads the shared rubric and holds no item lines of its own (D4).
 if [ -f "$LLD" ]; then
-  items="$(grep -n '^- \*\*lld\.' "$LLD" || true)"
-  if [ -n "$items" ]; then
-    pass "agents/lld-reviewer.md has rubric item lines"
+  if grep -qF 'shared/lld-rubric.md' "$LLD"; then
+    pass "agents/lld-reviewer.md references shared/lld-rubric.md"
   else
-    fail "agents/lld-reviewer.md has rubric item lines"
+    fail "agents/lld-reviewer.md references shared/lld-rubric.md"
   fi
-
-  malformed="$(printf '%s\n' "$items" | grep -v '^$' | grep -vE "^[0-9]+:${RUBRIC_RE#^}" || true)"
-  if [ -z "$malformed" ]; then
-    pass "every rubric item line matches the item format"
+  if grep -q '^- \*\*lld\.' "$LLD"; then
+    fail "agents/lld-reviewer.md has no '- **lld.' lines"
   else
-    fail "every rubric item line matches the item format"
-    printf '%s\n' "$malformed" | head -10 | sed 's/^/    /'
-  fi
-
-  ids="$(printf '%s\n' "$items" | grep -v '^$' | sed -E 's/^[0-9]+:- \*\*(lld\.[^*]*)\*\*.*/\1/')"
-  dupes="$(printf '%s\n' "$ids" | grep -v '^$' | sort | uniq -d || true)"
-  if [ -z "$dupes" ]; then
-    pass "rubric ids are unique"
-  else
-    fail "rubric ids are unique"
-    printf '%s\n' "$dupes" | sed 's/^/    duplicate: /'
-  fi
-
-  no_why="$(printf '%s\n' "$items" | grep -v '^$' | grep -v 'Why:' || true)"
-  if [ -z "$no_why" ]; then
-    pass "every rubric item line contains 'Why:'"
-  else
-    fail "every rubric item line contains 'Why:'"
-    printf '%s\n' "$no_why" | head -10 | sed 's/^/    /'
+    pass "agents/lld-reviewer.md has no '- **lld.' lines"
   fi
 else
-  fail "agents/lld-reviewer.md has rubric item lines (file missing)"
-  fail "every rubric item line matches the item format (file missing)"
-  fail "rubric ids are unique (file missing)"
-  fail "every rubric item line contains 'Why:' (file missing)"
+  fail "agents/lld-reviewer.md references shared/lld-rubric.md (file missing)"
+  fail "agents/lld-reviewer.md has no '- **lld.' lines (file missing)"
+fi
+
+# lld-writer reads the same rubric. Why: D4, one rubric for writer and reviewer.
+LLD_WRITER="$AGENTS_DIR/lld-writer.md"
+if [ -f "$LLD_WRITER" ] && grep -qF 'shared/lld-rubric.md' "$LLD_WRITER"; then
+  pass "agents/lld-writer.md references shared/lld-rubric.md"
+else
+  fail "agents/lld-writer.md references shared/lld-rubric.md"
+fi
+
+# Both rubric readers carry the C5 exit. Why: a run without its rubric looks clean
+# and is not (spec D4).
+for base in lld-reviewer lld-writer; do
+  if [ -f "$AGENTS_DIR/$base.md" ] \
+      && grep -qF '## Status: BLOCKED (rubric unreadable)' "$AGENTS_DIR/$base.md"; then
+    pass "agents/$base.md has the '## Status: BLOCKED (rubric unreadable)' exit"
+  else
+    fail "agents/$base.md has the '## Status: BLOCKED (rubric unreadable)' exit"
+  fi
+done
+
+# The rubric move is verbatim: 34 items, the Setup count in S4.2. Why: a dropped
+# item silently weakens every review.
+RUBRIC_COUNT_EXPECTED=34
+rubric_count="$(grep -c '^- \*\*lld\.' "$REPO_ROOT/shared/lld-rubric.md" 2>/dev/null || true)"
+if [ "$rubric_count" = "$RUBRIC_COUNT_EXPECTED" ]; then
+  pass "shared/lld-rubric.md has exactly $RUBRIC_COUNT_EXPECTED rubric items"
+else
+  fail "shared/lld-rubric.md has exactly $RUBRIC_COUNT_EXPECTED rubric items (found ${rubric_count:-none})"
 fi
 
 # --- bad-plan fixture: the Slice 2 Try-it needs it to trigger findings -----

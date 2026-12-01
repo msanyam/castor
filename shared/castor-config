@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# castor-config get|list <key>: read the main checkout's .claude/castor.yaml.
+# Subset only: scalars, flow lists, one nesting level. Absent key or file prints
+# nothing and exits 0. Exit 2: usage, not in a git repo, or the key is a block.
+# Limits: no submodule or bare repo (it uses --git-common-dir), and git >= 2.31
+# (--path-format). Dotted keys match only direct children of a mapping block;
+# block-list items and deeper keys are ignored.
+set -euo pipefail
+
+usage() {
+  echo "usage: castor-config get|list <key>" >&2
+  exit 2
+}
+
+[ "$#" -eq 2 ] || usage
+mode=$1
+key=$2
+case "$mode" in get | list) ;; *) usage ;; esac
+[ -n "$key" ] || usage
+
+common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || {
+  echo "castor-config: not in a git repo" >&2
+  exit 2
+}
+file="$(dirname "$common")/.claude/castor.yaml"
+[ -f "$file" ] || exit 0
+
+rc=0
+awk -v mode="$mode" -v key="$key" '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function unquote(s) {
+  if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
+  return s
+}
+# Drop a trailing comment: "#" at line start or after whitespace, outside quotes.
+function strip_comment(s,   i, c, q, out) {
+  q = ""; out = ""
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (q != "") { if (c == q) q = "" }
+    else if (c == "\"" || c == "\047") q = c
+    else if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) break
+    out = out c
+  }
+  return out
+}
+# Print a value: get prints it unquoted; list splits a flow list on commas outside quotes.
+function emit(v,   i, c, q, item) {
+  if (mode == "get") { print unquote(v); return }
+  if (v !~ /^\[.*\]$/) { print unquote(v); return }
+  v = substr(v, 2, length(v) - 2)
+  q = ""; item = ""
+  for (i = 1; i <= length(v); i++) {
+    c = substr(v, i, 1)
+    if (q != "") { if (c == q) q = ""; item = item c }
+    else if (c == "\"" || c == "\047") { q = c; item = item c }
+    else if (c == ",") { item = trim(item); if (item != "") print unquote(item); item = "" }
+    else item = item c
+  }
+  item = trim(item)
+  if (item != "") print unquote(item)
+}
+BEGIN {
+  n = split(key, kp, ".")
+  if (n > 2) exit 0
+  top = kp[1]; sub_k = (n == 2) ? kp[2] : ""
+  cur = ""; cw = -2
+}
+{
+  sub(/\r$/, "")
+  line = strip_comment($0)
+  if (trim(line) == "") next
+  indented = (line ~ /^[ \t]/)
+  body = trim(line)
+  match(line, /^[ \t]*/); w = RLENGTH
+  if (body ~ /^- /) {
+    if (cw == -2) cw = -1
+    next
+  }
+  c = index(body, ":")
+  if (c == 0) next
+  k = trim(substr(body, 1, c - 1))
+  v = trim(substr(body, c + 1))
+  if (!indented) {
+    cur = k; cw = -2
+    if (k == top && sub_k == "") {
+      if (v == "") exit 3
+      emit(v)
+      exit 0
+    }
+  } else if (cur == top && sub_k != "") {
+    if (cw == -2) cw = w
+    if (w != cw || k != sub_k) next
+    if (v == "") exit 3
+    emit(v)
+    exit 0
+  }
+}
+' "$file" || rc=$?
+
+if [ "$rc" -eq 3 ]; then
+  echo "castor-config: '$key' is a block, not a scalar or flow list" >&2
+  exit 2
+fi
+exit "$rc"

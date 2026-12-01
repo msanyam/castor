@@ -1,0 +1,45 @@
+[
+  {
+    "agent": "code-reviewer",
+    "severity": "WARNING",
+    "file": "src/example/handler.py",
+    "line": 17,
+    "section": "Error handling",
+    "rule": "no-silent-catch",
+    "found": "The except block swallows the error.",
+    "why": "",
+    "fix": "Re-raise the error."
+  },
+  {
+    "agent": "code-reviewer",
+    "severity": "INFO",
+    "file": "src/example/handler.py",
+    "line": 30,
+    "section": "Naming",
+    "rule": "naming-clarity",
+    "found": "The variable name is vague.",
+    "why": "A vague name hides intent from the next reader.",
+    "fix": "Rename it to describe its content."
+  },
+  {
+    "agent": "code-reviewer",
+    "severity": "SUGGESTION",
+    "file": "src/example/handler.py",
+    "line": 44,
+    "section": "Structure",
+    "rule": "Foo.Bar",
+    "found": "The helper is defined twice.",
+    "why": "Two copies drift apart.",
+    "fix": "Keep one and import it."
+  },
+  {
+    "agent": "code-reviewer",
+    "severity": "BLOCKER",
+    "line": 8,
+    "section": "Safety",
+    "rule": "unchecked-input",
+    "found": "User input reaches the query unchecked.",
+    "why": "Unchecked input allows injection.",
+    "fix": "Validate the input before use."
+  }
+]

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Create a worktree directly under <main>/.worktrees/, never nested.
+#
+# Usage: create <branch> [base-ref] [--no-setup]
+#   base-ref defaults to origin/<base_branch> from the manifest, else the branch
+#   origin/HEAD points at. The last stdout line is the absolute worktree path.
+# Exit 2: usage or a bad branch. Exit 1: git error, or .worktrees not ignored.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CONFIG="$(cd "$HERE/../../.." && pwd)/shared/castor-config"
+
+usage() {
+  echo "usage: create <branch> [base-ref] [--no-setup]" >&2
+  exit 2
+}
+
+RUN_SETUP=1
+POS=()
+for a in "$@"; do
+  if [[ "$a" == "--no-setup" ]]; then
+    RUN_SETUP=0
+  else
+    POS+=("$a")
+  fi
+done
+[[ ${#POS[@]} -ge 1 && ${#POS[@]} -le 2 ]] || usage
+BRANCH="${POS[0]}"
+BASE="${POS[1]:-}"
+
+# The name becomes a path and a git argument, so reject anything that could
+# escape .worktrees/ or be read as an option.
+if [[ -z "$BRANCH" || "$BRANCH" == -* || "$BRANCH" == *..* ||
+  "$BRANCH" == "@" || "$BRANCH" == *"@{"* ]] ||
+  ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
+  echo "create: bad branch name '$BRANCH'" >&2
+  exit 2
+fi
+
+# The main checkout comes from the common git dir, not --show-toplevel: from
+# inside a worktree the toplevel is that worktree, and the new one would nest
+# under it. --path-format=absolute because --git-common-dir is relative from a
+# subdirectory.
+COMMON="$(git rev-parse --path-format=absolute --git-common-dir)" || exit 1
+MAIN="$(dirname "$COMMON")"
+
+# Branch names carry slashes by convention (feat/foo), and git would read those
+# as directory separators, producing .worktrees/feat/foo plus an orphan feat/
+# left behind at removal. Flatten so every worktree is one flat entry.
+WT="$MAIN/.worktrees/${BRANCH//\//-}"
+
+# Without this every worktree shows as untracked in the main checkout.
+if ! git -C "$MAIN" check-ignore -q ".worktrees/probe"; then
+  echo "create: .worktrees/ is not gitignored; add '.worktrees/' to .gitignore first" >&2
+  exit 1
+fi
+
+if [[ -e "$WT" ]]; then
+  echo "create: $WT already exists" >&2
+  exit 1
+fi
+
+resolve_base() {
+  local base_branch
+  git fetch --quiet origin || exit 1
+  # A config failure exits 1 here: exit 2 is reserved for usage or a bad branch.
+  base_branch="$(cd "$MAIN" && "$CONFIG" get base_branch)" || {
+    echo "create: could not read base_branch from the manifest" >&2
+    exit 1
+  }
+  if [[ -n "$base_branch" ]]; then
+    BASE="origin/$base_branch"
+  else
+    BASE="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD)" || {
+      echo "create: no base_branch in the manifest and origin/HEAD is unset; pass a base-ref" >&2
+      exit 1
+    }
+  fi
+}
+
+if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  echo "Branch '$BRANCH' already exists, checking it out (base ref ignored)." >&2
+  git worktree add "$WT" "$BRANCH" >&2 || exit 1
+else
+  [[ -n "$BASE" ]] || resolve_base
+  git worktree add "$WT" -b "$BRANCH" "$BASE" >&2 || exit 1
+fi
+
+if [[ $RUN_SETUP -eq 1 ]]; then
+  "$HERE/setup" "$WT" >&2
+fi
+
+echo "$WT"

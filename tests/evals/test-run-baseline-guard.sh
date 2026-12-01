@@ -555,6 +555,37 @@ test_snapshot_castor_dirty_agents_file_marks_dirty() {
     assert_true "an uncommitted agents/x.md reports PLUGIN_DIRTY=true" \
         grep -Fqx "PLUGIN_DIRTY=true" "$OUT_DIR/snap_agents.out"
 }
+
+# snapshot_castor must also see uncommitted files under shared/. Why: castor-config
+# and the shared rubrics are read by agents at run time, so an edit there during
+# a baseline would otherwise be recorded as castor_dirty=false.
+test_snapshot_castor_dirty_shared_file_marks_dirty() {
+    local root
+    local repo
+    root="$(new_root snap_shared)"
+    repo="$root/repo"
+    mkdir -p "$repo"
+    git -C "$repo" init -q
+    git -C "$repo" config user.email "test@example.invalid"
+    git -C "$repo" config user.name "test"
+    git -C "$repo" config commit.gpgsign false
+    printf 'x\n' >"$repo/seed.txt"
+    git -C "$repo" add seed.txt
+    git -C "$repo" commit -q -m "seed"
+
+    run_in_sourced snap_shared_clean \
+        'CASTOR_ROOT="$2"; snapshot_castor; echo "PLUGIN_DIRTY=$PLUGIN_DIRTY"' "$repo"
+    assert_exit "snapshot_castor on a clean repo (shared check) exits 0" snap_shared_clean 0
+    assert_true "a clean repo reports PLUGIN_DIRTY=false (shared check)" \
+        grep -Fqx "PLUGIN_DIRTY=false" "$OUT_DIR/snap_shared_clean.out"
+
+    touch_file "$repo/shared/x"
+    run_in_sourced snap_shared \
+        'CASTOR_ROOT="$2"; snapshot_castor; echo "PLUGIN_DIRTY=$PLUGIN_DIRTY"' "$repo"
+    assert_exit "snapshot_castor with an uncommitted shared/x exits 0" snap_shared 0
+    assert_true "an uncommitted shared/x reports PLUGIN_DIRTY=true" \
+        grep -Fqx "PLUGIN_DIRTY=true" "$OUT_DIR/snap_shared.out"
+}
 echo "run-baseline guard tests"
 
 test_ancestor_instruction_files_empty_tree_prints_nothing
@@ -579,6 +610,7 @@ test_refuse_instruction_files_none_present_exits_0_silently
 test_run_baseline_bad_flag_exits_2_before_any_work
 test_source_run_baseline_prints_nothing_and_creates_no_eval_runs_dir
 test_snapshot_castor_dirty_agents_file_marks_dirty
+test_snapshot_castor_dirty_shared_file_marks_dirty
 
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "STATUS: FAILED ($FAILURES failure(s))"

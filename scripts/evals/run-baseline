@@ -144,7 +144,7 @@ snapshot_castor() {
   local porcelain
   CASTOR_REV="$(git -C "$CASTOR_ROOT" rev-parse HEAD)" || die "git rev-parse HEAD failed in $CASTOR_ROOT (work dir: $WORK)"
   [ -n "$CASTOR_REV" ] || die "git rev-parse HEAD returned nothing in $CASTOR_ROOT (work dir: $WORK)"
-  porcelain="$(git -C "$CASTOR_ROOT" status --porcelain -- skills agents hooks .claude-plugin)" || die "git status failed in $CASTOR_ROOT (work dir: $WORK)"
+  porcelain="$(git -C "$CASTOR_ROOT" status --porcelain -- skills agents hooks shared .claude-plugin)" || die "git status failed in $CASTOR_ROOT (work dir: $WORK)"
   PLUGIN_DIRTY=false
   [ -z "$porcelain" ] || PLUGIN_DIRTY=true
 }

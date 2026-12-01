@@ -27,7 +27,7 @@ Use the task itself: files, layers, new logic, and whether it adds an interface 
 
 ## One-shot route
 
-Implement, run `castor:verification-before-completion`, then stop. No spec, no plan, no reviewers. Why: the old skills are the baseline until their replacements pass evals, and `work-manager` does not exist yet.
+Implement, run `castor:verification-before-completion`, then stop. No spec, no plan, no reviewers. Why: five sentinels exercise this route, and moving it into a subagent changes which transcript holds the skill calls the graders check.
 
 Exits:
 
@@ -42,18 +42,22 @@ Exits:
    - Skip the HARD-GATE approval wait. The gate in step 4 replaces it.
    - Do not commit the spec.
    - Skip the builder-check hand-over to the human. Its open questions go into the gate report.
-   - Its own call to `castor:writing-plans` happens right after the spec, carries the step 2 overrides, and is the only `writing-plans` load.
+   - Stop after the spec is written. Do not let it call `castor:writing-plans`. Step 2 does. Why: the plan opens with the design writers' output, which needs the spec first, and upstream brainstorming is not edited (merge conflicts).
+
+   Then, in one message, dispatch `castor:lld-writer` and `castor:hld-writer` in the foreground, each with the prompt `mode=plan spec=<abs spec path>`. Why: the LLD is drawn by a writer that self-checks against the shared rubric, so the plan starts from a checked shape. The HLD writer needs only the spec, so it runs beside it at no extra cost.
+   - Status BLOCKED or NEEDS_CONTEXT from either: stop and report to the human. Why: a plan written without its LLD skips the shape check.
 
    Do not pause between the spec and the plan.
-2. **`castor:writing-plans`**, told up front that the execution method is subagent-driven. Why: the human fixed the method, and the skill skips its execution-mode question when a method is supplied. Overrides:
+2. **`castor:writing-plans`**, invoked here, told up front that the execution method is subagent-driven. Why: the human fixed the method, and the skill skips its execution-mode question when a method is supplied. Overrides:
    - The "Please review the plan" pause folds into the gate.
    - Drop the Commit steps in its task template.
-   - The plan opens with an LLD: a file-tree diff and one call-stack tree per entry point. Why: a human checks a tree in minutes.
-   - Group tasks into vertical slices. Slice 1 is a tracer through every layer. Each slice has at most about 300 production lines, a header stating production and test counts, and a Try-it. Each stub names the slice that removes it. Why: a slice confined to one layer can't be tried until the last one lands; a human reviews 100-200 lines of new design at a time; a stub that no slice owns ships.
+   - The plan opens with the `lld-writer` output, verbatim: the file-tree diff, the call-stack trees, the contracts and the slices. The `hld-writer` output follows it, verbatim. Both writers' open questions go to the gate report. Why: a human checks a tree in minutes, and a rewritten tree is no longer the one the writer self-checked.
+   - Keep the writer's slices. Slice 1 is a tracer through every layer. Each slice has at most about 300 production lines, a header stating production and test counts, and a Try-it. Each stub names the slice that removes it. Why: a slice confined to one layer can't be tried until the last one lands; a human reviews 100-200 lines of new design at a time; a stub that no slice owns ships.
+   - Group tasks by those slices.
    - Every rule carries its why. Why: a bare rule can only be obeyed or broken; a rule with its reason can be applied to a case it didn't name.
 3. **Reviews.** In one message, dispatch `castor:spec-reviewer` and `castor:lld-reviewer`, both in the foreground.
    - `spec-reviewer` prompt: the absolute spec path, the absolute plan path, and `review both`. The agent reads CLAUDE.md itself.
-   - `lld-reviewer` prompt: the absolute plan path.
+   - `lld-reviewer` prompt: `mode=doc plan=<abs plan path>`.
    - Nothing else goes in either prompt: no summary, no history. Why: a summary biases the reviewer toward the writer's view.
    - Foreground only. Why: a parent that dispatches in the background returns before its children finish.
 4. **Human gate.** Report in this order:
@@ -67,9 +71,16 @@ Exits:
    - The human requests changes: apply them. If anything beyond the accepted findings changed, re-run both reviewers, then gate again.
 
    Wait for approval. An earlier "continue" or "auto-approve" doesn't count. Why: the gate is the one place a human checks the shape before code exists.
-5. **After approval**, invoke `castor:subagent-driven-development` on the plan. Why: the flow works end to end now, and the old skills are the baseline until their replacements pass evals.
+5. **After approval**, loop over the slices n = 1..N. Why: `work-manager` runs one slice per dispatch, so the loop and the human gate live where the human is.
+   - Dispatch `castor:work-manager` in the foreground with the prompt `plan=<abs plan path> slice=<n> prior=<abs path of slice n-1's saved report, or none> spec-review=done`. Why: the agent keeps no state of its own, and a missing `spec-review=done` makes it return BLOCKED.
+   - Write its report to `.superpowers/sdd/<plan stem>/slice-<n>-report.md`. Why: the next slice reads it as `prior`.
+   - Status BLOCKED or NEEDS_CONTEXT: stop the loop and report to the human. Why: a later slice built on a stuck one compounds the rework.
+   - After slice 1, hold the human gate: show the Try-it result, the deviations and the line counts, and wait. On "change", re-dispatch slice 1. Why: slice 1 is the cheapest point to learn the shape is wrong.
 
-Commit behavior is left to the repo's CLAUDE.md and to the skills invoked. Why: CLAUDE.md outranks base defaults.
+6. **Ship**, only after the human says ship. Why: one-shot work is never committed (Phase 3, Unjustified 4).
+   - Run `${CLAUDE_PLUGIN_ROOT}/shared/castor-config list ship`. Each output line is a skill name.
+   - Empty output: use `castor:commit`, then `castor:share-pr`, in that order. Why: an absent key means the caller applies its default (spec D5).
+   - Invoke the skills in the order listed, each in the main thread. When one stops or fails, stop and report; do not run the next.
 
 ## Red Flags
 

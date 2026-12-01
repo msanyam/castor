@@ -1,0 +1,13 @@
+Unchecked return value: the call can fail and the result is used without a check.
+
+Suggested fix: test the status before reading the output.
+
+<sub>Wrong here? 👎 or reply with one line on why; reasons tune the rubric.</sub>
+<!-- agents:code-reviewer:error-handling -->
+---
+Two reviewers flagged the same line: the name shadows an earlier variable.
+
+Suggested fix: rename the inner variable.
+
+<sub>Wrong here? 👎 or reply with one line on why; reasons tune the rubric.</sub>
+<!-- agents:code-reviewer:naming,lld-reviewer:lld.tree-owner,tool-runner:tool:SC2086 -->
