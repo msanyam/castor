@@ -31,11 +31,13 @@ Makes one well-formed commit after the repo's own checks pass. It never pushes a
    - `git diff HEAD` cannot see untracked files, so the last line prints them. A byte count above 20000 means that file was cut: read the rest before writing the message. Why: untracked files are invisible to the diff, so the message would miss them.
    - If `--stat` shows a very large diff, read the stat only and hand content-dependent work to a subagent.
    - Read the branch diff once per session. Re-read only `git diff --cached` after staging a subset, because that is a different, smaller diff.
-3. **Branch guard.** On the base branch (`castor-config get base_branch`, else `main` or `master`), stop and offer `git switch -c <name>`. Continue only on a feature branch, or if the user insists.
+3. **Branch guard.** On the base branch (`castor-config get base_branch`, else the branch `origin/HEAD` points at: `git symbolic-ref --short refs/remotes/origin/HEAD` minus `origin/`), stop and offer `git switch -c <name>`. Continue only on a feature branch, or if the user insists.
 4. **Review the diff.** Confirm it holds no debug code, secrets, commented-out blocks or unrelated files. Unstage and flag anything that should not go in.
 5. **Stage** only the files the user named, or everything (`git add -A`) when the user asked for everything. Never run `git status` after `git add`: `git add` fails loudly on its own.
 6. **Message.** Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow it. Add no attribution trailer.
 7. **Commit from a file.** Make a path with `mktemp`, write the message to it with the Write tool, run `git -C <path> commit -F <file>` (plain `git commit -F <file>` when no path), then remove the file. Never pass the message with `-m`. Why: backticks or `$` in a `-m` string corrupt the message or run code.
+
+8. **Ledger.** After a successful commit, append one `commit` line, skipped when `castor-config get ledger` is empty: `w=${path:-.}; l=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger); b=$(git -C "$w" branch --show-current); if [ -n "$l" ] && [ -n "$b" ]; then case $l in /*) ;; *) l="$(dirname "$(git -C "$w" rev-parse --path-format=absolute --git-common-dir)")/$l";; esac; mkdir -p "$(dirname "$l")"; jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$b" --arg o "$(git -C "$w" rev-parse HEAD)" '{ts:$ts,branch:$b,event:"commit",oid:$o}' >> "$l"; fi`. Set `w` in this same command (`path` when given, else `.`). Why: shell variables do not survive between Bash calls, so an unset `w` reads the wrong repo. Quoting and the detached-HEAD skip follow `docs/contract.md` §Ledger. Why: repos without a ledger keep none (implementing-features §5).
 
 ## When the commit is rejected
 

@@ -2,6 +2,7 @@
 
 Report path: ~/.castor/diagnose-castor/<session-id>/report.md
 Written: <ISO timestamp>
+Repo: <main-checkout root of the session cwd, from `dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`, or unknown>
 
 ## 1. Problem statement (REQUIRED)
 
@@ -65,6 +66,8 @@ A dimension with nothing to report says `none found — checked: <what was check
 ## 7. Castor involvement (REQUIRED)
 
 not indicated | possible | likely
+
+Implicated: <castor skills or agents, comma-separated, or none>
 
 Evidence lines: <path:line list>. This section states involvement only. It
 does not name a defect and does not propose a change.

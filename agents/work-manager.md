@@ -1,6 +1,6 @@
 ---
 name: work-manager
-description: Use when one slice of an approved plan needs building - it sizes the slice, runs the test-writer and writer pairs in parallel, reviews each task and returns a slice report; give it `plan=<abs> slice=<n> prior=<abs|none> spec-review=done`. Does NOT write the spec or plan, run the human gate, ledger gate lines, or commit.
+description: Use when one slice of an approved plan needs building - it sizes the slice, runs the test-writer and writer pairs in parallel, reviews each task and returns a slice report; give it `plan=<abs> slice=<n> prior=<abs|none> spec-review=done`. Appends the ledger's `writer_done` and `fix_sent` lines only. Does NOT write the spec or plan, run the human gate, write ledger `gate` lines, or commit.
 tools: Read, Grep, Glob, Bash, Agent
 model: inherit
 color: green
@@ -58,8 +58,8 @@ Announce the tier and the picks in one line. The plan is approved, so do not ask
   - **DONE_WITH_CONCERNS**: read the concerns. Correctness or scope concerns are fixed before review. Observations are noted.
   - **NEEDS_CONTEXT**: supply it and re-dispatch.
   - **BLOCKED**: re-brief once, with the missing context or a clearer task. If the writer is BLOCKED or NEEDS_CONTEXT again, return `## Status: BLOCKED` with its message. Why: never retry the same brief unchanged, because something has to change for a stuck writer to move.
-- Run the repo's tests when a batch finishes. Route each failure to its owner: a test bug to `test-writer`, a code bug to the writer.
-- Ledger: the writers' `writer_done` lines. Stub, removed by S6.1 (T22). Until then write none.
+- Run the repo's tests when a batch finishes. Route each failure to its owner: a test bug to `test-writer`, a code bug to the writer. For each task whose first run failed, append a `fix_sent` line with `source` `check` (section 4, step 6). Why: otherwise first-try pass reads 100%.
+- Ledger: on a writer's first report, append one `writer_done` line, quoted per `docs/contract.md` §Ledger, skipped when `castor-config get ledger` is empty: `l=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger); b=$(git branch --show-current); if [ -n "$l" ] && [ -n "$b" ]; then case $l in /*) ;; *) l="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/$l";; esac; mkdir -p "$(dirname "$l")"; jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$b" --arg a '<agent>' --arg t '<task>' --argjson g '<gaps array>' --argjson d '<deviations array>' '{ts:$ts,branch:$b,event:"writer_done",agent:$a,task:$t,gaps:$g,deviations:$d}' >> "$l"; fi`. Why: repos without a ledger keep none (implementing-features §5).
 
 ## 4. Per-task review
 
@@ -74,7 +74,7 @@ Fix loop, at most 5 rounds per task:
 3. Re-review with `${CLAUDE_PLUGIN_ROOT}/skills/subagent-driven-development/re-review-prompt.md`, on a fresh package.
 4. Rounds 4 and 5 use a fresh writer on a more capable model. Why: "If the implementer said it's stuck, something needs to change" (`skills/subagent-driven-development/SKILL.md`).
 5. Round 5 still failing: return `## Status: DONE_WITH_CONCERNS` and list each open finding under `## Unresolved`.
-6. Ledger: `fix_sent` per fix. Stub, removed by S6.1 (T22). Until then write none.
+6. Ledger: per fix, or per failed first check, append one `fix_sent` line, quoted per `docs/contract.md` §Ledger, skipped when `castor-config get ledger` is empty: `l=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger); b=$(git branch --show-current); if [ -n "$l" ] && [ -n "$b" ]; then case $l in /*) ;; *) l="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/$l";; esac; mkdir -p "$(dirname "$l")"; jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$b" --arg a '<agent>' --arg t '<task>' --arg r '<rule>' --arg s '<source>' --arg f '<file>' '{ts:$ts,branch:$b,event:"fix_sent",agent:$a,task:$t,rule:$r,source:$s,file:$f}' >> "$l"; fi`. Set `source` to `check` on a failed first check, else to the reviewer. Add `why` (`--arg w '<why>'` and `+ {why:$w}`) only when the finding states a cost, never empty. Why: repos without a ledger keep none (implementing-features §5).
 
 ## 5. Per-slice review
 

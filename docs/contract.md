@@ -76,4 +76,39 @@ Every posted inline comment ends with these two lines, in this order, as its las
 <!-- agents:<agent>:<rule>[,<agent>:<rule>…] -->
 ```
 
-- The `<sub>` line is fixed text. The marker lists one `<agent>:<rule>` pair per reviewer that raised the finding, comma-separated with no spaces, and each `<rule>` matches the rule id regex. Why: a thumbs-down or reply on a merged comment has to count against each rule that raised it, so the improver can tune the rubric from them (design spec section 7).
+- The `<sub>` line is fixed text. The marker lists one `<agent>:<rule>` pair per reviewer that raised the finding, comma-separated with no spaces, and each `<rule>` matches the rule id regex. Why: a thumbs-down or reply on a merged comment has to count against each rule that raised it, so the improver can tune the rubric from them (design spec section 7). A lone thumbs-down is recorded as evidence only; a maintainer's reply decides a rejection (`skills/improve-agents/references/metrics.md`).
+
+## Ledger
+
+One JSON object per line in the file named by `castor-config get ledger`. Writers append and never rewrite. Why: repos without a ledger keep none (spec section 4.8).
+
+Every line has `ts` (matching `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$`), `branch` and `event`. Valid means:
+
+- `writer_done` has `agent`, `task`, and `gaps` and `deviations` as arrays;
+- `fix_sent` has `agent`, `task`, `rule`, `source` and `file`;
+- `gate` has `gate` in `spec|slice1|rule-map`, `item`, and `decision` in `accept|reject|change`;
+- `commit` has `oid`, 40 lowercase hex characters, matching `^[0-9a-f]{40}$`;
+- `why` is optional. It is omitted when there is none and never written empty.
+
+Examples, one per event:
+
+```json
+{"ts":"2026-01-02T03:04:05Z","branch":"feat/x","event":"writer_done","agent":"code-writer","task":"T1","gaps":[],"deviations":["used a flag"]}
+{"ts":"2026-01-02T03:04:05Z","branch":"feat/x","event":"fix_sent","agent":"code-writer","task":"T1","rule":"lld.tree-sibling","source":"review","file":"src/a.sh","why":"reviewer cost note"}
+{"ts":"2026-01-02T03:04:05Z","branch":"feat/x","event":"gate","gate":"slice1","item":"slice 1 shape","decision":"change","why":"split the parser"}
+{"ts":"2026-01-02T03:04:05Z","branch":"feat/x","event":"commit","oid":"0123456789abcdef0123456789abcdef01234567"}
+```
+
+`source` on `fix_sent` is `check` when the fix answers a failed first check, otherwise the reviewer that raised it.
+
+Path resolution: a relative ledger path resolves against the repo root, which is the parent of the absolute git common dir, so every worktree writes the same file. An absolute path is used as is. Why: a line written in a removed worktree is lost (spec D6).
+
+Quoting: every free-text value goes through `jq --arg`, as a single-quoted shell word with each `'` written as `'\''`. A JSON array for `--argjson` is such a word too. Why: an unescaped `'` or `$` in a why or a deviation breaks the line or runs code.
+
+Skip the write when `git branch --show-current` is empty (detached HEAD), because `branch` must be non-empty. The idiom is `if … fi`, not `[ … ] && { … }`, so it exits 0 when no ledger is set.
+
+Append idiom, with the event fields varying per writer:
+
+```bash
+l=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger); b=$(git branch --show-current); if [ -n "$l" ] && [ -n "$b" ]; then case $l in /*) ;; *) l="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/$l";; esac; mkdir -p "$(dirname "$l")"; jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$b" '{ts:$ts,branch:$b,event:"<event>", …}' >> "$l"; fi
+```

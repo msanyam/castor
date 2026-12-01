@@ -214,6 +214,79 @@ else
   done
 fi
 
+# --- Ledger (C7): fixtures/contract/ledger-{good,bad}.jsonl, one JSON object per line ---
+# LEDGER_VALIDATOR may be set in the environment to swap the jq program; a
+# reconcile step uses it to prove the cases can fail. It receives one line at a
+# time and yields true or false.
+LEDGER_GOOD="$FIX_DIR/ledger-good.jsonl"
+LEDGER_BAD="$FIX_DIR/ledger-bad.jsonl"
+LEDGER_DEFAULT_VALIDATOR='
+def nes: type == "string" and length > 0;
+def arr: type == "array";
+def ts_ok: nes and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$");
+def why_ok: (has("why") | not) or (.why | nes);
+def by_event:
+  if .event == "writer_done" then (.agent | nes) and (.task | nes) and (.gaps | arr) and (.deviations | arr)
+  elif .event == "fix_sent" then (.agent | nes) and (.task | nes) and (.rule | nes) and (.source | nes) and (.file | nes)
+  elif .event == "gate" then (.gate | . == "spec" or . == "slice1" or . == "rule-map") and (.item | nes) and (.decision | . == "accept" or . == "reject" or . == "change")
+  elif .event == "commit" then (.oid | nes and test("^[0-9a-f]{40}$"))
+  else false end;
+type == "object" and (.ts | ts_ok) and (.branch | nes) and (.event | nes) and why_ok and by_event
+'
+LEDGER_VALIDATOR="${LEDGER_VALIDATOR:-$LEDGER_DEFAULT_VALIDATOR}"
+
+# ledger_verdict <file> <line number>: prints the validator verdict for that line.
+ledger_verdict() { sed -n "${2}p" "$1" | jq -r "$LEDGER_VALIDATOR" 2>/dev/null; }
+
+if [ ! -f "$LEDGER_GOOD" ]; then
+  fail "fixtures/contract/ledger-good.jsonl exists"
+else
+  n=0
+  total="$(wc -l < "$LEDGER_GOOD" | tr -d ' ')"
+  while [ "$n" -lt "$total" ]; do
+    n=$((n + 1))
+    ev="$(sed -n "${n}p" "$LEDGER_GOOD" | jq -r '.event' 2>/dev/null)"
+    v="$(ledger_verdict "$LEDGER_GOOD" "$n")"
+    if [ "$v" = "true" ]; then
+      pass "good ledger line $n ($ev) passes the C7 validator"
+    else
+      fail "good ledger line $n ($ev) passes the C7 validator (got: ${v:-no verdict})"
+    fi
+  done
+  if [ "$total" -ge 5 ]; then
+    pass "ledger-good.jsonl has a line per event (found $total lines)"
+  else
+    fail "ledger-good.jsonl has a line per event (found $total lines)"
+  fi
+  # One fix_sent carries no why: the optional-why path stays covered.
+  if jq -e 'select(.event == "fix_sent" and (has("why") | not))' "$LEDGER_GOOD" >/dev/null 2>&1; then
+    pass "ledger-good.jsonl holds a fix_sent without why"
+  else
+    fail "ledger-good.jsonl holds a fix_sent without why"
+  fi
+fi
+
+if [ ! -f "$LEDGER_BAD" ]; then
+  fail "fixtures/contract/ledger-bad.jsonl exists"
+else
+  n=0
+  for label in "commit with a 7-char oid" "gate with decision maybe" "writer_done with string gaps" "fix_sent with empty why" "line missing ts"; do
+    n=$((n + 1))
+    v="$(ledger_verdict "$LEDGER_BAD" "$n")"
+    if [ "$v" = "false" ]; then
+      pass "bad ledger line $n ($label) fails the C7 validator"
+    else
+      fail "bad ledger line $n ($label) fails the C7 validator (got: ${v:-no verdict})"
+    fi
+  done
+  total="$(wc -l < "$LEDGER_BAD" | tr -d ' ')"
+  if [ "$total" = "5" ]; then
+    pass "ledger-bad.jsonl holds exactly the 5 named bad lines"
+  else
+    fail "ledger-bad.jsonl holds exactly the 5 named bad lines (found $total)"
+  fi
+fi
+
 echo
 echo "Passed: $PASSES  Failed: $FAILURES"
 [ "$FAILURES" -eq 0 ]

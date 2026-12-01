@@ -71,11 +71,13 @@ Exits:
    - The human requests changes: apply them. If anything beyond the accepted findings changed, re-run both reviewers, then gate again.
 
    Wait for approval. An earlier "continue" or "auto-approve" doesn't count. Why: the gate is the one place a human checks the shape before code exists.
+
+   Ledger: per decided item, append one `gate` line, quoted per `docs/contract.md` §Ledger. Here `gate` is `"spec"`; step 5 writes `"slice1"`. Skipped when `castor-config get ledger` is empty: `l=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger); b=$(git branch --show-current); if [ -n "$l" ] && [ -n "$b" ]; then case $l in /*) ;; *) l="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/$l";; esac; mkdir -p "$(dirname "$l")"; jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$b" --arg g '<gate>' --arg i '<item>' --arg d '<accept|reject|change>' '{ts:$ts,branch:$b,event:"gate",gate:$g,item:$i,decision:$d}' >> "$l"; fi`. Add `why` only when the human gave one: `--arg w '<why>'` and `+ {why:$w}`. Why: repos without a ledger keep none (implementing-features §5).
 5. **After approval**, loop over the slices n = 1..N. Why: `work-manager` runs one slice per dispatch, so the loop and the human gate live where the human is.
    - Dispatch `castor:work-manager` in the foreground with the prompt `plan=<abs plan path> slice=<n> prior=<abs path of slice n-1's saved report, or none> spec-review=done`. Why: the agent keeps no state of its own, and a missing `spec-review=done` makes it return BLOCKED.
    - Write its report to `.superpowers/sdd/<plan stem>/slice-<n>-report.md`. Why: the next slice reads it as `prior`.
    - Status BLOCKED or NEEDS_CONTEXT: stop the loop and report to the human. Why: a later slice built on a stuck one compounds the rework.
-   - After slice 1, hold the human gate: show the Try-it result, the deviations and the line counts, and wait. On "change", re-dispatch slice 1. Why: slice 1 is the cheapest point to learn the shape is wrong.
+   - After slice 1, hold the human gate: show the Try-it result, the deviations and the line counts, and wait, then append the `gate` line from step 4. On "change", re-dispatch slice 1. Why: slice 1 is the cheapest point to learn the shape is wrong.
 
 6. **Ship**, only after the human says ship. Why: one-shot work is never committed (Phase 3, Unjustified 4).
    - Run `${CLAUDE_PLUGIN_ROOT}/shared/castor-config list ship`. Each output line is a skill name.

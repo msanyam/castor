@@ -14,10 +14,10 @@ LLD="$AGENTS_DIR/lld-reviewer.md"
 # lld-reviewer so lld-writer reads the same items.
 RUBRICS="shared/lld-rubric.md"
 
-SKILLS="implement-feature spec-review castor-init worktree code-review commit share-pr pr-review resolve-pr-comments"
+SKILLS="implement-feature spec-review castor-init worktree code-review commit share-pr pr-review resolve-pr-comments improve-agents"
 # Skills only the human invokes; each must set disable-model-invocation: true.
 # Why: D7, so a model never runs a skill that writes the manifest or creates worktrees on its own.
-USER_ONLY_SKILLS="castor-init worktree code-review pr-review"
+USER_ONLY_SKILLS="castor-init worktree code-review pr-review improve-agents"
 FIXTURE="$SCRIPT_DIR/fixtures/bad-plan.md"
 
 SKILL_BYTES_MAX=9216
@@ -25,13 +25,13 @@ DESCRIPTION_CHARS_MAX=1024
 AGENT_BYTES_MAX=16384
 # Agents allowed Write/Edit (WRITE_AGENTS) or Agent (ORCHESTRATORS); every other
 # agent must have neither. Why: a reviewer that can edit or spawn can change what
-# it judges. agents-improver and code-reviewer join at their own slices' Reconcile.
-WRITE_AGENTS="test-writer code-writer"
-ORCHESTRATORS="work-manager code-reviewer"
+# it judges.
+WRITE_AGENTS="test-writer code-writer agents-improver"
+ORCHESTRATORS="work-manager code-reviewer agents-improver"
 # Agents that must name their own convention file within the first 20 body
 # lines. Later slices append lld-reviewer, lld-writer and the rest. Why: C4, so a
 # repo can add per-agent conventions without editing the plugin.
-CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer"
+CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver"
 # Paths that must stay free of local paths and emails; absent paths are skipped.
 # Why: the repo is public.
 LEAK_PATHS="skills/implement-feature skills/spec-review skills/castor-init skills/worktree skills/code-review skills/pr-review skills/commit skills/share-pr skills/resolve-pr-comments skills/improve-agents agents shared docs/contract.md docs/migration.md tests/castor/fixtures"

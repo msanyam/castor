@@ -44,7 +44,7 @@ Create a todo per step. Steps 5–7 run only on their stated condition.
 4. **Report.** Fill every section of `templates/report.md` in order, write
    it to the workspace, show it, and give the path. Check what cited content
    actually proves and preserve the supporting case; a symlink alias is not a
-   redundant copy.
+   redundant copy. Fill `Repo:` (main-checkout root) and §7 `Implicated:`.
 5. **GitHub issues** — when report §7 says possible or likely, or your
    partner asks. Search open and closed issues for the symptoms per
    `references/github-issues.md`. Show matches and suggest adding the
