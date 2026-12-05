@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Create a worktree directly under <main>/.worktrees/, never nested.
+#
+# Usage: create <branch> [base-ref] [--no-setup]
+#        create <name> <ref> --detach [--no-setup]
+#   base-ref defaults to shared/base-branch (manifest base_branch, else the
+#   branch origin/HEAD points at). --detach checks <ref> out with no branch; the
+#   ref is required, non-empty, and is not fetched (the caller already has it).
+#   The last stdout line is the absolute worktree path.
+# Exit 2: usage, a bad name, or a base-ref starting with '-'. Exit 1: git error,
+# .worktrees not ignored, the path exists, no base, or setup failed (the path is
+# still printed last).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SHARED="$(cd "$HERE/../../.." && pwd)/shared"
+
+usage() {
+  echo "usage: create <branch> [base-ref] [--no-setup] | create <name> <ref> --detach [--no-setup]" >&2
+  exit 2
+}
+
+RUN_SETUP=1
+DETACH=0
+POS=()
+for a in "$@"; do
+  case "$a" in
+  --no-setup) RUN_SETUP=0 ;;
+  --detach) DETACH=1 ;;
+  *) POS+=("$a") ;;
+  esac
+done
+[[ ${#POS[@]} -ge 1 && ${#POS[@]} -le 2 ]] || usage
+BRANCH="${POS[0]}"
+BASE="${POS[1]:-}"
+# A detached worktree has no branch to default a base for, so a non-empty ref is
+# required. Why: an empty one would reach git and exit 1 instead of the usage exit 2.
+[[ $DETACH -eq 0 || -n "$BASE" ]] || usage
+# A ref is a git argument: reject a leading '-' so it cannot be read as an option.
+# Why: `create feat/q --orphan --no-setup` would otherwise create an orphan branch,
+# and --detach is for PR review, where refs are less trusted.
+if [[ "$BASE" == -* ]]; then
+  echo "create: bad base ref '$BASE'" >&2
+  exit 2
+fi
+
+# The name becomes a path and a git argument, so reject anything that could
+# escape .worktrees/ or be read as an option.
+if [[ -z "$BRANCH" || "$BRANCH" == -* || "$BRANCH" == *..* ||
+  "$BRANCH" == "@" || "$BRANCH" == *"@{"* ]] ||
+  ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
+  echo "create: bad branch name '$BRANCH'" >&2
+  exit 2
+fi
+
+# The main checkout comes from the common git dir, not --show-toplevel: from
+# inside a worktree the toplevel is that worktree, and the new one would nest
+# under it. --path-format=absolute because --git-common-dir is relative from a
+# subdirectory.
+COMMON="$(git rev-parse --path-format=absolute --git-common-dir)" || exit 1
+MAIN="$(dirname "$COMMON")"
+
+# Branch names carry slashes by convention (feat/foo), and git would read those
+# as directory separators, producing .worktrees/feat/foo plus an orphan feat/
+# left behind at removal. Flatten so every worktree is one flat entry.
+WT="$MAIN/.worktrees/${BRANCH//\//-}"
+
+# Without this every worktree shows as untracked in the main checkout.
+if ! git -C "$MAIN" check-ignore -q ".worktrees/probe"; then
+  echo "create: .worktrees/ is not gitignored; add '.worktrees/' to .gitignore first" >&2
+  exit 1
+fi
+
+if [[ -e "$WT" ]]; then
+  echo "create: $WT already exists" >&2
+  exit 1
+fi
+
+resolve_base() {
+  git fetch --quiet origin || exit 1
+  # base-branch names both sources on stderr when it fails; its "pass a base
+  # explicitly" means nothing to a script that takes no arguments, so add the
+  # usable form. Why: otherwise the user has no way to act on the message.
+  BASE="origin/$("$SHARED/base-branch")" || {
+    echo "create: could not resolve a base branch; pass one: create <branch> <base-ref>" >&2
+    exit 1
+  }
+}
+
+if [[ $DETACH -eq 1 ]]; then
+  git worktree add --detach "$WT" "$BASE" >&2 || exit 1
+elif git show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  echo "Branch '$BRANCH' already exists, checking it out (base ref ignored)." >&2
+  git worktree add "$WT" "$BRANCH" >&2 || exit 1
+else
+  [[ -n "$BASE" ]] || resolve_base
+  git worktree add "$WT" -b "$BRANCH" "$BASE" >&2 || exit 1
+fi
+
+if [[ $RUN_SETUP -eq 1 ]]; then
+  "$HERE/setup" "$WT" >&2 || {
+    # %q so the rerun survives a paste when a path has a space. Why: the command
+    # is what the human needs from this message.
+    printf 'create: setup failed; worktree left at %s; rerun %q %q after fixing\n' "$WT" "$HERE/setup" "$WT" >&2
+    echo "$WT"
+    exit 1
+  }
+fi
+
+echo "$WT"
