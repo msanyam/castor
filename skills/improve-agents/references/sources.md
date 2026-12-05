@@ -14,6 +14,7 @@ ROOT=$(dirname "$ROOT")
 REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
 [ -n "$REPO" ] || { echo "gh repo view gave no repo; check gh auth"; exit 1; }
 ENC=$(printf %s "$ROOT" | sed 's/[^A-Za-z0-9]/-/g')
+[ "${#ENC}" -le 200 ] || { echo "ENC is over 200 characters; Claude Code hashes such project names, so the project dir cannot be matched by name"; exit 1; }
 LEDGER=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger) || { echo "castor-config get ledger failed; its message is above"; exit 1; }
 case "$LEDGER" in ""|/*) ;; *) LEDGER="$ROOT/$LEDGER" ;; esac
 printf 'RUN=%q\nSINCE=%q\nCFG=%q\nROOT=%q\nREPO=%q\nENC=%q\nLEDGER=%q\nQUERY=%q\nPRS=%q\nROWS=%q\nTR=%q\n' \
@@ -23,7 +24,7 @@ echo "since=$SINCE cfg=$CFG ledger=${LEDGER:-none}"
 
 - `SINCE` arrives already validated and capped at 30 days by the caller, and the snippet re-checks its shape. Why: a garbage value matches nothing, which looks the same as a quiet fortnight.
 - `ROOT` is the main checkout, not the working directory, and a relative ledger path resolves against it (spec D6). Why: D6 gives the cost: a line written in a removed worktree is lost.
-- `REPO` and `ENC` come from the checkout, never a constant. An empty `ROOT` or `REPO`, or a failed `castor-config`, stops the run with a message, so `ENC` has no empty-case guard. `ENC` is `ROOT` with every non-alphanumeric character replaced by `-`. Why: a non-empty `ROOT` can't encode to an empty `ENC`, and an unset window or path matches nothing, which looks the same as a quiet fortnight.
+- `REPO` and `ENC` come from the checkout, never a constant. An empty `ROOT` or `REPO`, or a failed `castor-config`, stops the run with a message, so `ENC` has no empty-case guard. `ENC` is `ROOT` with every non-alphanumeric character replaced by `-`. Why: a non-empty `ROOT` can't encode to an empty `ENC`, and an unset window or path matches nothing, which looks the same as a quiet fortnight. Claude Code truncates a project directory name over 200 characters and appends a hash (verified against the installed binary 2.1.285, `replace(/[^a-zA-Z0-9]/g,"-")` plus a 200-character cap), so no match is possible by name and the snippet stops when `ENC` is longer. Why: an empty match reads like a quiet fortnight. A worktree directory (`$ENC--worktrees-<name>`) can pass 200 characters while `ENC` does not, and is not matched (known limit).
 - Memories: `*.md` files under `memory/` in each project directory from the next snippet, newer than `$SINCE`, plus `.claude/agent-memory/` when it exists.
 - A project directory matches only when its name is exactly `$ENC` or `$ENC` followed by `--worktrees-`. Never match `$ENC*`. Why: a prefix match also reads a sibling repo whose path starts with this one.
 

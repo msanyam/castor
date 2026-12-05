@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for docs/contract.md `## Finding` and `## Rule id`. The jq validator below is
-# the contract in executable form: the `## Finding` keys, severity set, integer lines and the
-# rule-id regex. The fixtures hold good and bad findings; no network.
+# the contract in executable form: the `## Finding` keys, severity set, the agent pattern,
+# line >= 1, end_line >= line, and the rule-id regex (both with no newline). The fixtures
+# hold good and bad findings; no network.
 # A reconcile step can break the validator in a temp copy of this script to prove
 # the cases can fail.
 set -u
@@ -20,34 +21,40 @@ fail() { echo "  [FAIL] $1"; FAILURES=$((FAILURES + 1)); }
 RULE_RE='^(lld\.[a-z0-9-]+|guideline:[^#[:space:]]+#[a-z0-9-]+|new:[a-z0-9-]+|[a-z][a-z0-9-]*(:[A-Za-z0-9]+)?)$'
 CONTRACT="$SCRIPT_DIR/../../docs/contract.md"
 
-# The docs/contract.md `## Finding` contributors agent pattern, verbatim; cases below check VALIDATOR,
-# docs/contract.md and skills/pr-review/SKILL.md each hold the same string.
+# The docs/contract.md `## Finding` agent pattern (the agent field and the agent part of a
+# contributors entry), verbatim; cases below check VALIDATOR, docs/contract.md and
+# skills/pr-review/SKILL.md each hold the same string.
 AGENT_RE='^[a-z][a-z0-9-]*$'
 
 # The validator takes one finding object and yields true or false.
 # docs/contract.md `## Finding`: agent, severity, file, line, section, rule, found, why, fix, with
-# end_line and contributors optional. line and end_line are integers, the rest
-# non-empty strings. contributors is an array of at least 2 "<agent>:<rule>"
+# end_line and contributors optional. agent matches the agent pattern and contains no
+# newline (an absent agent is invalid); rule is a non-empty string matching the rule-id
+# regex with no newline (jq's $ matches before a final newline, so the regex alone
+# accepts "x-y" plus a newline, and a newline breaks the marker parse). line is an
+# integer >= 1; end_line, when present, is an integer >= line; the rest are non-empty
+# strings. contributors is an array of at least 2 "<agent>:<rule>"
 # strings, all distinct: split on the FIRST ":", the agent part matches the agent
 # pattern, the rest matches the rule-id regex. No entry contains ",", "<", ">" or a
 # newline (the marker is a comma-joined list inside an HTML comment).
 VALIDATOR='
 def nes: type == "string" and length > 0;
 def int: type == "number" and . == floor;
-def rule_ok: nes and test($re);
+def rule_ok: nes and (test("\n") | not) and test($re);
+def agent_ok: nes and (test("\n") | not) and test("^[a-z][a-z0-9-]*$");
 def contributor_ok:
   type == "string"
   and (test("[,<>\n]") | not)
   and (index(":") as $i
     | $i != null
-    and (.[:$i] | test("^[a-z][a-z0-9-]*$"))
+    and (.[:$i] | agent_ok)
     and (.[$i + 1:] | rule_ok));
 type == "object"
-and (.agent | nes)
+and (.agent | agent_ok)
 and (.severity | . == "BLOCKER" or . == "WARNING" or . == "SUGGESTION")
 and (.file | nes)
-and (.line | int)
-and ((has("end_line") | not) or (.end_line | int))
+and (.line | int and . >= 1)
+and (.line as $l | (has("end_line") | not) or (.end_line | int and . >= $l))
 and (.section | nes)
 and (.rule | rule_ok)
 and (.found | nes)
@@ -252,6 +259,12 @@ contrib_invalid "a contributors entry containing > fails" '["a:guideline:d>e.md#
 contrib_invalid "a contributors entry containing --> fails" '["a:guideline:d-->e.md#x","b:new:x"]'
 # jq's $ matches before a final newline, so the rule regex alone accepts this entry.
 contrib_invalid "a contributors entry with a trailing newline fails" '["a:new:x\n","b:new:x"]'
+# E4: a null or non-string element. Twin: the 2-entry valid cases above (e.g. CONTRIB_OK).
+contrib_invalid "a contributors element null fails" '["a:new:x",null]'
+contrib_invalid "a contributors element 5 fails" '["a:new:x",5]'
+contrib_invalid "a contributors element {} fails" '["a:new:x",{}]'
+contrib_invalid "a nested array as a contributors element fails" '["a:new:x",["a:x-y"]]'
+contrib_invalid "a leading null contributors element fails" '[null,"a:new:x"]'
 
 # --- pr-review filter: behaviour beyond contributors -----------------------------
 # F <jq filter on BASE> prints one compact finding derived from BASE.
@@ -299,6 +312,68 @@ fexp "filter: a dropped finding's bad keys are not counted as lost" \
   "[$(F '.why = "" | . + {end_line: 1, contributors: ["a:new:x"]}'),$B]" "$(out_json "[$B]" 1 0 0)"
 fexp "filter: dropped counts every dropped finding among kept ones" \
   "[$B,$(F '.why = ""'),$(F '.line = 0'),$B]" "$(out_json "[$B,$B]" 2 0 0)"
+
+# --- E1 to E3: rule newline, agent pattern, line and end_line ranges -------------
+# Each row of the plan's behaviour table runs through VALIDATOR; the rows whose
+# filter behaviour is new also run through the real pr-review filter. Every invalid
+# case has a valid twin that differs only in the changed field.
+# edge_valid / edge_invalid <label> <jq filter applied to BASE>: VALIDATOR verdict
+# plus the filter keeping the finding untouched / dropping it (dropped 1, kept []).
+edge_valid() {
+  expect_valid "$1" "$2"
+  local f
+  f="$(F "$2")"
+  fexp "filter keeps: $1" "[$f]" "$(out_json "[$f]" 0 0 0)"
+}
+edge_invalid() {
+  expect_invalid "$1" "$2"
+  fexp "filter drops: $1" "[$(F "$2")]" "$(out_json '[]' 1 0 0)"
+}
+
+# E1: a rule id contains no newline (jq's $ matches before a final newline).
+edge_valid "twin: rule x-y passes" '.rule = "x-y"'
+edge_invalid "rule x-y followed by a newline fails" '.rule = "x-y\n"'
+
+# E2: agent matches ^[a-z][a-z0-9-]*$ and contains no newline; an absent agent is invalid.
+edge_valid "agent code-reviewer passes" '.agent = "code-reviewer"'
+edge_valid "agent with digits and hyphens passes" '.agent = "a1-b2"'
+edge_invalid "agent key absent fails" 'del(.agent)'
+edge_invalid "agent Code-Reviewer fails" '.agent = "Code-Reviewer"'
+edge_invalid "agent a,b fails" '.agent = "a,b"'
+edge_invalid "agent a>b fails" '.agent = "a>b"'
+edge_invalid "agent with a space fails" '.agent = "a b"'
+edge_invalid "an empty agent fails" '.agent = ""'
+edge_invalid "agent a followed by a newline fails" '.agent = "a\n"'
+edge_invalid "a non-string agent fails" '.agent = 5'
+# Shape cases: each fails for ONE reason, so a loosening of exactly that part of the
+# pattern flips it. Why: the agent is the one defence between a malformed name and the
+# improver's first-":" split; a name like castor:code-reviewer would be attributed to
+# agent "castor" with rule "code-reviewer:x-y". The cases above all fail for another
+# reason (case in the middle, "," ">" space, empty, newline, type), so none of them
+# notices a pattern that merely admits ":", "_", a leading digit or a leading capital.
+edge_invalid "a plugin-prefixed agent castor:code-reviewer fails" '.agent = "castor:code-reviewer"'
+edge_invalid "an agent with a leading digit 1a fails" '.agent = "1a"'
+edge_invalid "an agent with a leading hyphen -a fails" '.agent = "-a"'
+edge_invalid "an agent with an underscore a_b fails" '.agent = "a_b"'
+edge_invalid "an agent with a mid-string capital aB fails" '.agent = "aB"'
+edge_invalid "an agent with a leading capital Ab fails" '.agent = "Ab"'
+edge_invalid "an agent with a leading Unicode letter fails" '.agent = "éa"'
+# The pattern's [a-z0-9-]* tail admits a trailing hyphen (docs/contract.md, E2), so a-
+# is the valid twin that keeps a "tighten to no trailing hyphen" change from passing.
+edge_valid "twin: agent with a trailing hyphen a- passes" '.agent = "a-"'
+
+# E3: line >= 1 and end_line >= line. The filter keeps a finding whose end_line is bad
+# (it removes end_line), and those filter cases exist above, so these rows check VALIDATOR
+# and, for line -4, the filter drop (line 0 and line 1 have their own filter cases above).
+expect_valid "line 1 passes" '.line = 1'
+expect_invalid "line 0 fails" '.line = 0'
+edge_invalid "line -4 fails" '.line = -4'
+expect_valid "twin: end_line equal to line passes" '. + {end_line: 3}'
+expect_valid "end_line above line passes" '. + {end_line: 9}'
+expect_invalid "end_line below line fails" '. + {end_line: 2}'
+expect_invalid "end_line 0 below line fails" '. + {end_line: 0}'
+expect_invalid "end_line below a larger line fails" '.line = 10 | . + {end_line: 9}'
+expect_valid "twin: end_line equal to a larger line passes" '.line = 10 | . + {end_line: 10}'
 
 # A non-object array element aborts jq (exit 5): the skill's step 1 turns that into
 # "post nothing", so the abort must stay loud: non-zero exit, a message, no output.

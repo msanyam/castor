@@ -23,11 +23,11 @@ Every reviewer returns each finding as one JSON object. The objects go in one ar
 
 | Key | Type | Rule |
 |---|---|---|
-| `agent` | string | The reviewer's name without any plugin prefix. |
+| `agent` | string | The reviewer's name without any plugin prefix. It matches `^[a-z][a-z0-9-]*$` and contains no newline (see Rule id). A finding whose `agent` fails the pattern is dropped by pr-review before posting. Why: it is written into the `<!-- agents:... -->` marker with rule, and one pattern for every agent name in the marker (here and in contributors) keeps them from drifting; a reader of the contract alone could not tell what a violation costs. |
 | `severity` | string | `BLOCKER`, `WARNING` or `SUGGESTION`. |
 | `file` | string | Path relative to the repo root. |
-| `line` | integer | First line of the finding. |
-| `end_line` | integer | Optional. Last line, when the finding spans lines. |
+| `line` | integer | First line of the finding: an integer of at least 1. A finding whose `line` is below 1 is dropped by pr-review before posting. Why: a reader of the contract alone could not tell what a violation costs. |
+| `end_line` | integer | Optional. Last line, when the finding spans lines: an integer of at least line. pr-review removes a bad end_line and keeps the finding. |
 | `section` | string | The part of the doc or diff the finding sits in. In a diff review, `section` is `Diff` unless the reviewer names a narrower part. Why: pr-review drops a finding with an empty `section`, so a diff-mode finding without one vanishes. |
 | `rule` | string | A rule id (below). |
 | `found` | string | What the code or doc says. |
@@ -57,6 +57,8 @@ A rule id matches this regex:
 ```
 ^(lld\.[a-z0-9-]+|guideline:[^#[:space:]]+#[a-z0-9-]+|new:[a-z0-9-]+|[a-z][a-z0-9-]*(:[A-Za-z0-9]+)?)$
 ```
+
+A rule id contains no newline, and a finding whose rule id contains one is dropped by pr-review before posting. Why: jq's `$` matches before a final newline, so the regex alone accepts `x-y` followed by a newline, and a newline breaks the `[^ ]+` marker parse the improver uses; a reader of the contract alone could not tell what a violation costs.
 
 | Form | Example | Meaning |
 |---|---|---|

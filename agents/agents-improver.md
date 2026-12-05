@@ -22,6 +22,7 @@ First prompt line: `since=<YYYY-MM-DD> run=<abs dir>`. Anything else: return `##
 1. **Gather** in your own thread with the snippets in sources.md, writing to files in `run`. Why: the gathered data feeds the classifiers by value, and only you hold the window and the ledger.
    - One paginated GraphQL call over PRs merged in the window: review threads, replies, reactions and commits. Never add per-PR follow-up pages. Why: that puts an HTTP call inside a loop over unbounded input.
    - A PR whose threads, thread comments or commits exceed their page is recorded as `truncated`, and the metrics print each such PR number. Never drop it silently. Why: a silently dropped PR looks the same as a PR with no feedback.
+   - When a gather snippet exits non-zero, stop and return its output verbatim under `## Status: BLOCKED`, naming the snippet. Why: the guards in sources.md (since, repo, ENC over 200 characters) explain themselves on stdout, and nothing relays that message to the human, so the run looks like an unexplained failure.
    - Claude commits versus human commits, per the "Human change after done" section of metrics.md.
    - The ledger (`castor-config get ledger`), the memories, human messages under 1,000 characters from transcripts in the window, and the diagnose reports for this repo.
 2. **Classify in parallel** with three `haiku` agents of type `Explore` in one message, one per input. Give each only its slice and its output shape from sources.md. Why: three independent reads finish together, and each slice needs a different judgment.

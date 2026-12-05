@@ -366,6 +366,196 @@ else
   fail "shared/lld-rubric.md has exactly $RUBRIC_COUNT_EXPECTED rubric items (found ${rubric_count:-none})"
 fi
 
+# --- contract edge cases E5 and E6: text-presence checks ------------------
+# docs/castor/specs/2026-12-05-contract-edge-cases.md `### E5` and `### E6`.
+# Each check pins key tokens, not exact wording, so a rewording passes and a
+# removal fails.
+
+# window_has <file> <anchor> <needle> <radius>: true when <needle> appears on a
+# line within <radius> lines of a line containing <anchor> (fixed strings).
+window_has() {
+  awk -v anchor="$2" -v needle="$3" -v radius="$4" '
+    { line[NR] = $0 }
+    index($0, anchor) { a[++n] = NR }
+    END {
+      for (i = 1; i <= n; i++)
+        for (j = a[i] - radius; j <= a[i] + radius; j++)
+          if (j >= 1 && j <= NR && index(line[j], needle)) found = 1
+      exit found ? 0 : 1
+    }' "$1"
+}
+
+# line_has_all <file> <token...>: true when one line contains every token
+# (fixed strings). A leading '!' on a token means the line must NOT contain it.
+line_has_all() {
+  local file="$1"
+  shift
+  # Tokens are joined with the ASCII unit separator (\034), not a newline: BSD awk
+  # rejects a newline inside -v.
+  awk -v toks="$(printf '%s\034' "$@")" '
+    BEGIN { n = split(toks, t, "\034") - 1 }
+    {
+      ok = 1
+      for (i = 1; i <= n; i++) {
+        tok = t[i]
+        if (substr(tok, 1, 1) == "!") { if (index($0, substr(tok, 2))) ok = 0 }
+        else if (!index($0, tok)) ok = 0
+      }
+      if (ok) { found = 1; exit }
+    }
+    END { exit found ? 0 : 1 }' "$file"
+}
+
+# E5: both places that hand the human `git worktree remove --force <path>` say to
+# run it only when no other review of this PR is running. Why: `--force` removes a
+# worktree regardless of what is using it, so run beside another review of the same
+# PR it deletes the files that review is reading.
+# Each check anchors on the existing prose of its step, not on the bare command, so
+# deleting the phrase from one step cannot be covered by the other.
+CODE_REVIEWER="$AGENTS_DIR/code-reviewer.md"
+E5_PHRASE='no other review of this PR is running'
+# Step 2 (`create` failed, `<path> already exists`, a leftover worktree): the case
+# spec E5 exists for.
+if [ -f "$CODE_REVIEWER" ] \
+    && window_has "$CODE_REVIEWER" 'already exists' "$E5_PHRASE" 1; then
+  pass "agents/code-reviewer.md step 2 (leftover worktree) limits the recovery command to when $E5_PHRASE"
+else
+  fail "agents/code-reviewer.md step 2 (leftover worktree) limits the recovery command to when $E5_PHRASE"
+fi
+# Step 7 (removal failed, manual command under `## Agents`).
+if [ -f "$CODE_REVIEWER" ] \
+    && window_has "$CODE_REVIEWER" 'If removal fails' "$E5_PHRASE" 1; then
+  pass "agents/code-reviewer.md step 7 (removal failed) limits the manual command to when $E5_PHRASE"
+else
+  fail "agents/code-reviewer.md step 7 (removal failed) limits the manual command to when $E5_PHRASE"
+fi
+
+# E6: sources.md guards ENC at 200 characters and documents the two limits.
+# Why: Claude Code hashes a project-dir name over 200 characters, so a name match
+# silently finds nothing, which reads like a quiet fortnight.
+SOURCES="$REPO_ROOT/skills/improve-agents/references/sources.md"
+
+# The guard is run, not grepped. Why: a text match on `${#ENC}` and `200` passes
+# `-le 2000`, `-ge 200` or a deleted `|| { ...; exit 1; }` tail, and a guard that
+# silently stops guarding brings back the quiet fortnight: a project path over 200
+# characters matches no Claude project directory and the run reports nothing.
+# run_guard <guard line> <length>: runs the line with ENC set to <length> 'a's in a
+# subshell, so its `exit 1` ends only the subshell. Sets GUARD_OUT (stdout and
+# stderr) and GUARD_RC.
+run_guard() {
+  local enc
+  enc="$(printf '%*s' "$2" '' | tr ' ' a)"
+  # shellcheck disable=SC2034  # ENC is read by the guard line that eval runs
+  GUARD_OUT="$(ENC="$enc"; eval "$1" 2>&1)"
+  GUARD_RC=$?
+}
+
+# Exactly one line must hold `${#ENC}`: none means the guard is gone (fail, not
+# skip), and several would mean prose is mixed in with the code and would be run.
+GUARD_LINE=""
+guard_count=0
+if [ -f "$SOURCES" ]; then
+  guard_count="$(grep -cF '${#ENC}' "$SOURCES")"
+  GUARD_LINE="$(grep -F '${#ENC}' "$SOURCES" | head -1)"
+fi
+if [ "$guard_count" -eq 1 ]; then
+  pass "sources.md holds exactly one line that tests \${#ENC}"
+else
+  fail "sources.md holds exactly one line that tests \${#ENC} (found $guard_count)"
+fi
+
+# 200 characters is the longest name Claude Code keeps unhashed: the guard must pass
+# silently.
+if [ "$guard_count" -eq 1 ]; then
+  run_guard "$GUARD_LINE" 200
+  if [ "$GUARD_RC" -eq 0 ] && [ -z "$GUARD_OUT" ]; then
+    pass "sources.md guard accepts an ENC of 200 characters silently"
+  else
+    fail "sources.md guard accepts an ENC of 200 characters silently (rc=$GUARD_RC, output: $GUARD_OUT)"
+  fi
+else
+  fail "sources.md guard accepts an ENC of 200 characters silently (no single guard line to run)"
+fi
+
+# 201 characters is hashed: the guard must stop the run (rc 1) with a message that
+# names the limit, so the stop is never silent.
+if [ "$guard_count" -eq 1 ]; then
+  run_guard "$GUARD_LINE" 201
+  case "$GUARD_OUT" in *200*) guard_says_200=1 ;; *) guard_says_200=0 ;; esac
+  if [ "$GUARD_RC" -eq 1 ] && [ "$guard_says_200" -eq 1 ]; then
+    pass "sources.md guard rejects an ENC of 201 characters with exit 1 and a message naming 200"
+  else
+    fail "sources.md guard rejects an ENC of 201 characters with exit 1 and a message naming 200 (rc=$GUARD_RC, output: $GUARD_OUT)"
+  fi
+else
+  fail "sources.md guard rejects an ENC of 201 characters with exit 1 and a message naming 200 (no single guard line to run)"
+fi
+
+# The guard's own message also says 200 and hash, so the sentence check skips any
+# line holding '${#ENC}'; otherwise deleting the sentence would still pass.
+if [ -f "$SOURCES" ] && line_has_all "$SOURCES" '200' 'hash' '!${#ENC}'; then
+  pass "sources.md says a name over 200 characters is hashed by Claude Code"
+else
+  fail "sources.md says a name over 200 characters is hashed by Claude Code"
+fi
+
+# A worktree dir (`ENC--worktrees-<name>`) can pass 200 while ENC does not; the
+# guard misses it. Why: sources.md must state the known limit so a silent empty
+# match on a long worktree name is not read as a quiet fortnight.
+if [ -f "$SOURCES" ] && line_has_all "$SOURCES" '--worktrees-' '200' 'match'; then
+  pass "sources.md says a worktree dir passing 200 characters is not matched"
+else
+  fail "sources.md says a worktree dir passing 200 characters is not matched"
+fi
+
+# agents-improver: a gather snippet that exits non-zero ends the run with the
+# snippet's own output under `## Status: BLOCKED`. Why: a failed snippet (such as
+# the ENC guard) otherwise yields empty files, and an empty gather reads like a
+# quiet fortnight; the output is the only place the cause is named.
+# window_has_all <file> <anchor> <radius> <needle...>: true when, around some line
+# containing <anchor> (radius lines either side), every needle appears.
+window_has_all() {
+  local file="$1" anchor="$2" radius="$3"
+  shift 3
+  awk -v anchor="$anchor" -v radius="$radius" -v toks="$(printf '%s\034' "$@")" '
+    BEGIN { n = split(toks, t, "\034") - 1 }
+    { line[NR] = $0 }
+    index($0, anchor) { a[++m] = NR }
+    END {
+      for (i = 1; i <= m; i++) {
+        text = ""
+        for (j = a[i] - radius; j <= a[i] + radius; j++)
+          if (j >= 1 && j <= NR) text = text "\n" line[j]
+        ok = 1
+        for (k = 1; k <= n; k++) if (!index(text, t[k])) ok = 0
+        if (ok) found = 1
+      }
+      exit found ? 0 : 1
+    }' "$file"
+}
+IMPROVER="$AGENTS_DIR/agents-improver.md"
+if [ -f "$IMPROVER" ] \
+    && window_has_all "$IMPROVER" 'snippet' 1 'BLOCKED' 'verbatim'; then
+  pass "agents/agents-improver.md returns a failed snippet's output verbatim under ## Status: BLOCKED"
+else
+  fail "agents/agents-improver.md returns a failed snippet's output verbatim under ## Status: BLOCKED"
+fi
+
+# improve-agents: where the skill reads the agents-improver return, a return that
+# starts with `## Status:` (BLOCKED or NEEDS_CONTEXT) is printed as it is and the
+# run stops, with no commit, push or push question. Why: such a return has no
+# `## Worktree` section, so without the rule it reads as an empty run with no cause
+# and the guard messages in sources.md reach nobody.
+# One line must hold both tokens: `## Status:` and `stop`, so a stray `stop` elsewhere
+# or a `## Status:` mention with no stop does not pass.
+IMPROVE_SKILL="$REPO_ROOT/skills/improve-agents/SKILL.md"
+if [ -f "$IMPROVE_SKILL" ] \
+    && line_has_all "$IMPROVE_SKILL" '## Status:' 'stop'; then
+  pass "skills/improve-agents/SKILL.md stops on an agents-improver return that starts with ## Status:"
+else
+  fail "skills/improve-agents/SKILL.md stops on an agents-improver return that starts with ## Status:"
+fi
+
 # --- absence checks: every path the Phase 7 cut deletes stays deleted ----
 # docs/castor/specs/2026-12-01-phases-4-7.md `### 4.11 Phase 7 keep/delete` marks each of these delete.
 for rel in \
