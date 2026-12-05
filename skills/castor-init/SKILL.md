@@ -33,7 +33,7 @@ writers:
   - agent: castor:code-writer
 ```
 
-Items containing commas are unsupported.
+An item that contains a comma must be double-quoted.
 
 ## Steps
 

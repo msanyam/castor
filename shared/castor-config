@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # castor-config get|list <key>: read the main checkout's .claude/castor.yaml.
 # Subset only: scalars, flow lists, one nesting level. Absent key or file prints
-# nothing and exits 0. Exit 2: usage, not in a git repo, or the key is a block.
+# nothing and exits 0. Exit 2: usage, git failed, the key is a block, or a sibling
+# under the block is indented inconsistently with its first child.
 # Limits: no submodule or bare repo (it uses --git-common-dir), and git >= 2.31
 # (--path-format). Dotted keys match only direct children of a mapping block;
 # block-list items and deeper keys are ignored.
@@ -18,15 +19,15 @@ key=$2
 case "$mode" in get | list) ;; *) usage ;; esac
 [ -n "$key" ] || usage
 
-common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || {
-  echo "castor-config: not in a git repo" >&2
+common="$(git rev-parse --path-format=absolute --git-common-dir)" || {
+  echo "castor-config: git rev-parse failed (needs git >= 2.31 and a non-bare repo)" >&2
   exit 2
 }
 file="$(dirname "$common")/.claude/castor.yaml"
 [ -f "$file" ] || exit 0
 
 rc=0
-awk -v mode="$mode" -v key="$key" '
+CASTOR_MANIFEST="$file" awk -v mode="$mode" -v key="$key" '
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
 function unquote(s) {
   if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
@@ -65,6 +66,8 @@ BEGIN {
   if (n > 2) exit 0
   top = kp[1]; sub_k = (n == 2) ? kp[2] : ""
   cur = ""; cw = -2
+  # Via ENVIRON, not -v: -v would interpret backslash escapes in the path.
+  manifest = ENVIRON["CASTOR_MANIFEST"]
 }
 {
   sub(/\r$/, "")
@@ -89,7 +92,13 @@ BEGIN {
       exit 0
     }
   } else if (cur == top && sub_k != "") {
-    if (cw == -2) cw = w
+    if (cw == -2) { cw = w; cws = substr(line, 1, w) }
+    # Shorter, or as long but not identical (tab/space mix): a mis-indented sibling.
+    # Longer prefixes are deeper children and stay ignored. Skipped when cw is -1.
+    if (cw >= 0 && (w < cw || (w == cw && substr(line, 1, w) != cws))) {
+      printf "castor-config: inconsistent indentation under \047%s\047 at line %d of %s; indent its keys alike\n", top, NR, manifest > "/dev/stderr"
+      exit 4
+    }
     if (w != cw || k != sub_k) next
     if (v == "") exit 3
     emit(v)
@@ -102,4 +111,6 @@ if [ "$rc" -eq 3 ]; then
   echo "castor-config: '$key' is a block, not a scalar or flow list" >&2
   exit 2
 fi
+# rc 4: awk already wrote the indentation message with the line number.
+[ "$rc" -ne 4 ] || exit 2
 exit "$rc"

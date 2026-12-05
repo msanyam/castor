@@ -208,6 +208,158 @@ src="$(make_src one-arg)"
 run_stage "$src"
 assert_exit "one argument exits 2" 2
 
+# --- staging counts and leftover warnings (pr2 review fixes, Task 5.2) ------
+# Why: staging zero files silently ran trials with no checks, and a reference
+# the regex cannot rewrite (uppercase, say) silently kept an upstream skill
+# name in a check that can then never pass.
+
+# run_stage_split <args...>: like run_stage, but stdout and stderr are kept
+# apart (STAGE_OUT, STAGE_ERR) so the tests can assert on stderr alone.
+run_stage_split() {
+    STAGE_RC=0
+    STAGE_OUT="$("$SCRIPT_UNDER_TEST" "$@" 2>"$TEST_ROOT/split.err")" || STAGE_RC=$?
+    STAGE_ERR="$(cat "$TEST_ROOT/split.err")"
+}
+
+# assert_err_has_line <description> <fixed text>: some stderr line contains it.
+assert_err_has_line() {
+    local description="$1"
+    local text="$2"
+
+    if printf '%s\n' "$STAGE_ERR" | grep -qF -- "$text"; then
+        pass "$description"
+    else
+        fail "$description"
+        echo "    expected stderr to contain: $text"
+        printf '%s\n' "$STAGE_ERR" | sed 's/^/      stderr: /'
+    fi
+}
+
+# assert_err_lacks <description> <fixed text>
+assert_err_lacks() {
+    local description="$1"
+    local text="$2"
+
+    if printf '%s\n' "$STAGE_ERR" | grep -qF -- "$text"; then
+        fail "$description"
+        printf '%s\n' "$STAGE_ERR" | sed 's/^/      stderr: /'
+    else
+        pass "$description"
+    fi
+}
+
+test_stage_scenarios_no_matching_files_exits_1() {
+    local src dst expected
+
+    # A scenario dir holding only files the script never rewrites.
+    src="$(make_src no-match)"
+    dst="$TEST_ROOT/no-match/dst"
+    mkdir -p "$src/scen"
+    printf 'echo hello\n' > "$src/scen/setup.sh"
+    expected="error: no checks.sh, checks-manifest.json or story.md under $dst/*/"
+    run_stage_split "$src" "$dst"
+    if [[ "$STAGE_RC" -eq 1 ]]; then
+        pass "no matching files: exits 1"
+    else
+        fail "no matching files: exits 1"
+        echo "    expected exit 1, got $STAGE_RC"
+    fi
+    if [[ "$STAGE_ERR" == "$expected" ]]; then
+        pass "no matching files: stderr is the error naming the dst glob"
+    else
+        fail "no matching files: stderr is the error naming the dst glob"
+        echo "    expected: $expected"
+        printf '%s\n' "$STAGE_ERR" | sed 's/^/      stderr: /'
+    fi
+
+    # An empty source dir stages nothing either.
+    src="$(make_src no-match-empty)"
+    dst="$TEST_ROOT/no-match-empty/dst"
+    expected="error: no checks.sh, checks-manifest.json or story.md under $dst/*/"
+    run_stage_split "$src" "$dst"
+    if [[ "$STAGE_RC" -eq 1 && "$STAGE_ERR" == "$expected" ]]; then
+        pass "no matching files: an empty source dir exits 1 with the same error"
+    else
+        fail "no matching files: an empty source dir exits 1 with the same error"
+        echo "    exit $STAGE_RC"
+        printf '%s\n' "$STAGE_ERR" | sed 's/^/      stderr: /'
+    fi
+}
+
+# Uppercase after the colon is not matched by the rewrite regex, so the
+# reference survives into dst and must be reported by file.
+test_stage_scenarios_leftover_superpowers_warns() {
+    local src dst
+
+    src="$(make_src leftover)"
+    dst="$TEST_ROOT/leftover/dst"
+    mkdir -p "$src/scen1" "$src/scen2" "$src/scen3"
+    printf 'check-transcript skill-called superpowers:Foo\n' > "$src/scen1/checks.sh"
+    printf 'naming `superpowers:Bar`\n' > "$src/scen2/story.md"
+    printf 'check-transcript skill-called superpowers:writing-plans\n' > "$src/scen3/checks.sh"
+    run_stage_split "$src" "$dst"
+
+    # Why: a leftover is a warning, never a failure; run-baseline must not die after staging.
+    assert_exit "leftover superpowers: staging still exits 0" 0
+    assert_err_has_line "leftover superpowers: warning names scen1/checks.sh" "$dst/scen1/checks.sh"
+    assert_err_has_line "leftover superpowers: warning names scen2/story.md" "$dst/scen2/story.md"
+    assert_err_lacks "leftover superpowers: no warning for the fully rewritten scen3/checks.sh" "$dst/scen3/checks.sh"
+    assert_file_equals \
+        "leftover superpowers: the rewritable reference in scen3 is still rewritten" \
+        "$dst/scen3/checks.sh" \
+        $'check-transcript skill-called castor:writing-plans\n'
+    assert_staged_unchanged \
+        "leftover superpowers: the unmatched reference is left as it was" \
+        "$src/scen1/checks.sh" "$dst/scen1/checks.sh"
+}
+
+# checks-manifest.json is one of the three files the leftover scan covers. Why:
+# dropping its glob from the scan passed every test, so a manifest check naming
+# an upstream skill could never pass and nothing said so.
+test_stage_scenarios_leftover_in_manifest_json_warns() {
+    local src dst
+
+    src="$(make_src leftover-manifest)"
+    dst="$TEST_ROOT/leftover-manifest/dst"
+    mkdir -p "$src/scen1" "$src/scen2"
+    printf '{"check": "skill-called", "args": ["superpowers:Foo"]}\n' > "$src/scen1/checks-manifest.json"
+    printf '{"check": "skill-called", "args": ["superpowers:writing-plans"]}\n' > "$src/scen2/checks-manifest.json"
+    run_stage_split "$src" "$dst"
+
+    assert_exit "leftover in manifest: staging still exits 0" 0
+    assert_err_has_line "leftover in manifest: warning names scen1/checks-manifest.json" "$dst/scen1/checks-manifest.json"
+    assert_err_lacks "leftover in manifest: no warning for the fully rewritten scen2/checks-manifest.json" "$dst/scen2/checks-manifest.json"
+    assert_file_equals \
+        "leftover in manifest: the rewritable reference in scen2 is still rewritten" \
+        "$dst/scen2/checks-manifest.json" \
+        $'{"check": "skill-called", "args": ["castor:writing-plans"]}\n'
+}
+
+# Guards against over-warning: a normal staging run is silent.
+test_stage_scenarios_clean_rewrite_emits_no_warning() {
+    local src dst
+
+    src="$(make_src clean)"
+    dst="$TEST_ROOT/clean/dst"
+    mkdir -p "$src/scen"
+    printf 'check-transcript skill-called superpowers:writing-plans\n' > "$src/scen/checks.sh"
+    run_stage_split "$src" "$dst"
+
+    if [[ "$STAGE_RC" -eq 0 && -z "$STAGE_ERR" && -z "$STAGE_OUT" ]]; then
+        pass "clean rewrite: exits 0 with no output"
+    else
+        fail "clean rewrite: exits 0 with no output"
+        echo "    exit $STAGE_RC"
+        printf '%s\n' "$STAGE_ERR" | sed 's/^/      stderr: /'
+        printf '%s\n' "$STAGE_OUT" | sed 's/^/      stdout: /'
+    fi
+}
+
+test_stage_scenarios_no_matching_files_exits_1
+test_stage_scenarios_leftover_superpowers_warns
+test_stage_scenarios_leftover_in_manifest_json_warns
+test_stage_scenarios_clean_rewrite_emits_no_warning
+
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "STATUS: FAILED ($FAILURES failure(s))"
     exit 1

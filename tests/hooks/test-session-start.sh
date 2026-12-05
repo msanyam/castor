@@ -10,7 +10,11 @@ FAILURES=0
 TEST_ROOT="$(mktemp -d)"
 
 cleanup() {
-    rm -rf "$TEST_ROOT"
+    # The unreadable-skill test leaves a chmod 000 file behind if it aborts, and
+    # a guard may block removal. Restore perms and tolerate failure so cleanup
+    # never changes the exit status.
+    chmod -R u+rwX "$TEST_ROOT" 2>/dev/null || true
+    rm -rf "$TEST_ROOT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -307,6 +311,77 @@ if [[ -f "$cat_marker" ]]; then
 else
     fail "session-start pipes its JSON through cat when cat is on PATH"
 fi
+
+# The hook's header must name castor, not the upstream plugin.
+header_line="$(sed -n 2p "$HOOK_UNDER_TEST")"
+expected_header='# SessionStart hook for the castor plugin (adapted from superpowers)'
+if [[ "$header_line" == "$expected_header" ]]; then
+    pass "session-start header names the castor plugin"
+else
+    fail "session-start header names the castor plugin"
+    echo "    expected line 2: $expected_header"
+    echo "    actual line 2:   $header_line"
+fi
+
+# An unreadable using-superpowers skill must be reported on stderr and in the
+# injected context, not injected as instruction-looking text. Why: the old
+# fallback put "Error reading using-superpowers skill" into the model's context
+# as if it were instructions while stderr stayed empty, so the session started
+# without its skill and nobody was told.
+# The hook resolves its plugin root from $0, so a copy of hooks/ plus the one
+# skill it reads is a complete plugin root for this test.
+unreadable_root="$TEST_ROOT/unreadable-skill/plugin"
+unreadable_home="$(make_home unreadable-skill)"
+unreadable_skill="$unreadable_root/skills/using-superpowers/SKILL.md"
+mkdir -p "$unreadable_root/skills/using-superpowers"
+cp -R "$REPO_ROOT/hooks" "$unreadable_root/hooks"
+cp "$REPO_ROOT/skills/using-superpowers/SKILL.md" "$unreadable_skill"
+
+run_copied_hook() {
+    # Sets hook_rc, hook_stdout, hook_stderr for the copied plugin.
+    local errfile="$TEST_ROOT/unreadable-skill/stderr"
+    hook_rc=0
+    hook_stdout="$(env -i PATH="${PATH:-}" HOME="$unreadable_home" \
+        CLAUDE_PLUGIN_ROOT="$unreadable_root" \
+        bash "$unreadable_root/hooks/session-start" 2>"$errfile")" || hook_rc=$?
+    hook_stderr="$(<"$errfile")"
+}
+
+# Positive twin: readable skill gives its content and a silent stderr.
+skill_first_line="$(sed -n 1p "$unreadable_skill")"
+run_copied_hook
+twin_context="$(printf '%s' "$hook_stdout" | jq -r '.hookSpecificOutput.additionalContext' 2>/dev/null || true)"
+if [[ "$hook_rc" -eq 0 && -z "$hook_stderr" && -n "$skill_first_line" \
+    && "$twin_context" == *"$skill_first_line"* \
+    && "$twin_context" != *"failed to load"* \
+    && "$twin_context" != *"Error reading using-superpowers skill"* ]]; then
+    pass "session-start with readable skill injects its content and writes nothing to stderr"
+else
+    fail "session-start with readable skill injects its content and writes nothing to stderr"
+    echo "    rc=$hook_rc stderr=[$hook_stderr]"
+    echo "    expected context to contain skill line: $skill_first_line"
+fi
+
+chmod 000 "$unreadable_skill"
+if [[ "$(id -u)" -eq 0 ]] || [[ -r "$unreadable_skill" ]]; then
+    echo "  [SKIP] session-start with unreadable skill (chmod 000 does not block reads here: running as root or on a filesystem that ignores modes)"
+else
+    run_copied_hook
+    unreadable_context="$(printf '%s' "$hook_stdout" | jq -r '.hookSpecificOutput.additionalContext' 2>/dev/null || true)"
+    unreadable_problems=()
+    [[ "$hook_rc" -eq 0 ]] || unreadable_problems+=("exit code was $hook_rc, expected 0")
+    [[ "$hook_stderr" == *"cannot read"* ]] || unreadable_problems+=("stderr lacks 'cannot read': [$hook_stderr]")
+    [[ "$unreadable_context" == *"failed to load"* ]] || unreadable_problems+=("additionalContext lacks 'failed to load'")
+    [[ "$unreadable_context" == *"$unreadable_skill"* ]] || unreadable_problems+=("additionalContext lacks the skill path $unreadable_skill")
+    [[ "$unreadable_context" != *"Error reading using-superpowers skill"* ]] || unreadable_problems+=("additionalContext still contains 'Error reading using-superpowers skill'")
+    if [[ "${#unreadable_problems[@]}" -eq 0 ]]; then
+        pass "session-start with unreadable skill warns on stderr and reports the load failure in context"
+    else
+        fail "session-start with unreadable skill warns on stderr and reports the load failure in context"
+        printf '    %s\n' "${unreadable_problems[@]}"
+    fi
+fi
+chmod 644 "$unreadable_skill" 2>/dev/null || true
 
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "STATUS: FAILED ($FAILURES failure(s))"

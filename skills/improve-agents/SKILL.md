@@ -13,12 +13,12 @@ Turns what humans rejected, corrected or rewrote after an agent's work into rule
 
 1. **Resolve `since`.** Default 14 days. `--since <date|Nd>` overrides it and is capped at 30 days; print a line when the cap clamps the value. Turn it into `<YYYY-MM-DD>`. Why: the improver's GraphQL gather pages through every merged PR in the window, so an unbounded window is an unbounded loop of HTTP pages.
 2. **Make the run directory** with `mktemp -d` and print its absolute path once. Use that literal path as `<RUN>` in every later command, including the cleanup, and never rely on a shell variable. Why: shell state does not survive between Bash calls, so a variable is empty at cleanup and the directory, which holds PR comment text, stays in tmp.
-3. **Dispatch** `castor:agents-improver` in the foreground, with the prompt `since=<YYYY-MM-DD> run=<RUN>` and nothing else. Why: the first prompt line is `key=value` pairs (C5), and the foreground return is the only way to get its `Worktree` path.
-4. **Show** its `## Metrics` and `## Signals` to the user.
-5. **Read `## Worktree`.** If it is `none`, stop after step 4 and go to step 8. Why: an empty PR costs a human review and holds nothing.
+3. **Dispatch** `castor:agents-improver` in the foreground, with the prompt `since=<YYYY-MM-DD> run=<RUN>` and nothing else. Why: the first prompt line is `key=value` pairs (`agents/agents-improver.md`, its opening `First prompt line` line), and the foreground return is the only way to get its `Worktree` path.
+4. **Show** its `## Metrics` and `## Signals` to the user, and its `## Dropped` whenever it is non-empty.
+5. **Read `## Worktree`.** If it is `none`, say why using `## Dropped`, stop after step 4 and go to step 8. Why: an empty PR costs a human review and holds nothing. "No edit qualified", "create failed" and "every edit failed its checks" otherwise end the same way with no explanation.
 6. **Commit** with `castor:commit path=<worktree>`. If it fails, give the worktree path and go to step 8. Why: that skill owns the message format and the verify gate, and the hooks are the only automated gate on a prompt-only change.
 7. **Ask the user before pushing.** Only on yes:
-   1. `<branch>` is `git -C <worktree> branch --show-current`. `<base_branch>` is `${CLAUDE_PLUGIN_ROOT}/shared/castor-config get base_branch`, or when empty the output of `git symbolic-ref --short refs/remotes/origin/HEAD` with the leading `origin/` stripped. Both empty: stop and go to step 8. Why: with an empty `--base`, `gh` picks the target branch itself.
+   1. `<branch>` is `git -C <worktree> branch --show-current`. `<base_branch>` is the output of `${CLAUDE_PLUGIN_ROOT}/shared/base-branch`, run as `cd <worktree> && "${CLAUDE_PLUGIN_ROOT}/shared/base-branch"`. If it exits non-zero, show its message and go to step 8. Why: with an empty `--base`, `gh` picks the target branch itself.
    2. Run `git -C <worktree> push -u origin <branch>`.
    3. Write the PR title and the `## PR body` text to two `mktemp` files, then from the worktree run `gh pr create --draft --base <base_branch> --title "$(cat <titlefile>)" --body-file <bodyfile>`. Why: the body comes from untrusted PR text, and inline backticks or `$(...)` in it would be shell-expanded.
 

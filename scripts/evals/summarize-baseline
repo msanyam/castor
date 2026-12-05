@@ -38,19 +38,28 @@ done
 # One "scenario<TAB>outcome" line per counted row. Rows skipped by the matrix before anything
 # runs (reasons from evals/src/contracts/batch.ts) are dropped; any other skip reason
 # (stopped, rate-limited) is a cell that should have run, so it counts as indeterminate.
+# A row with a run_id whose verdict.json is missing, unparseable, holds anything but a single
+# document, or whose .final is not exactly "pass", "fail" or "indeterminate" (absent, non-string,
+# other string, e.g. "PASS" or "error") also counts as indeterminate but warns with the path.
+# Why: a grader that renames or re-cases its enum would otherwise turn every cell into a silent
+# indeterminate with exit 0 after hours of paid trials.
+# A row with no run_id is already reported in the table, and an "indeterminate" .final is a real
+# grader verdict, so neither warns. Warnings never change the exit code.
 outcomes() {
-  local f trial scenario run_id final
+  local f trial scenario run_id final verdict
   for f in "${rows[@]}"; do
     trial="${f%/batches/*}"
     while IFS=$'\t' read -r scenario run_id; do
       final=indeterminate
       if [ -n "$run_id" ]; then
-        final="$(jq -r '.final' "$trial/$run_id/verdict.json" 2>/dev/null || true)"
+        verdict="$trial/$run_id/verdict.json"
+        # -s: a file that is not exactly one document (empty, or two) yields no output, so it
+        # warns instead of handing back a multi-line $final.
+        if ! final="$(jq -ers 'if length == 1 then .[0].final | select(. == "pass" or . == "fail" or . == "indeterminate") else empty end' "$verdict" 2>/dev/null)"; then
+          echo "summarize-baseline: no pass/fail verdict at $verdict" >&2
+          final=indeterminate
+        fi
       fi
-      case "$final" in
-        pass | fail) ;;
-        *) final=indeterminate ;;
-      esac
       printf '%s\t%s\n' "$scenario" "$final"
     done < <(jq -r 'select(.skipped as $s | ["directive", "draft", "tier", "harness", "os"] | index($s) | not) | [.scenario, (if .skipped then "" else (.run_id // "") end)] | @tsv' "$f")
   done

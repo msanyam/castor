@@ -157,6 +157,39 @@ assert_stdout_exact() {
     fi
 }
 
+# assert_stderr_exact <description> <name> <expected file>: byte-exact diff of
+# everything the script wrote to stderr.
+assert_stderr_exact() {
+    local description="$1"
+    local name="$2"
+    local expected_file="$3"
+
+    if diff "$expected_file" "$TEST_ROOT/$name.err" >"$TEST_ROOT/$name.errdiff" 2>&1; then
+        pass "$description"
+    else
+        fail "$description"
+        sed 's/^/      /' "$TEST_ROOT/$name.errdiff"
+    fi
+}
+
+# assert_stderr_empty <description> <name>
+assert_stderr_empty() {
+    local description="$1"
+    local name="$2"
+
+    if [[ ! -s "$TEST_ROOT/$name.err" ]]; then
+        pass "$description"
+    else
+        fail "$description"
+        sed 's/^/      stderr: /' "$TEST_ROOT/$name.err"
+    fi
+}
+
+# warning_line <work> <trial> <run_id>: the frozen warning text for one run.
+warning_line() {
+    printf 'summarize-baseline: no pass/fail verdict at %s/trial-%s/%s/verdict.json\n' "$1" "$2" "$3"
+}
+
 echo "summarize-baseline tests"
 
 # --- main case: Task 2 fixture, exact stdout --------------------------------
@@ -340,6 +373,218 @@ add_verdict "$l_work" 1 r1a '{"final":"pass"}'
 printf '{"scenario":"al\n' >>"$l_work/trial-1/batches/b1/results.jsonl"
 run_script l "$l_work"
 assert_exit "results.jsonl with a truncated JSON line after a valid row exits 1" l 1
+
+# --- verdict warnings (pr2 review fixes, Task 5.2) --------------------------
+# Why: summarize-baseline runs after hours of paid trials. A verdict.json that
+# is missing or unparseable was silently counted as indeterminate, hiding a
+# broken grader. But "indeterminate" is a real grader verdict, and every run
+# stays exit 0 so run-baseline does not die after the paid trials.
+
+HEADER_T2="- castor: abcdef1 (dirty: no) · evals: 1234567 · agent: claude · credential: opus5_sub · tier: sentinel · trials: 2"
+HEADER_T1="- castor: abcdef1 (dirty: no) · evals: 1234567 · agent: claude · credential: opus5_sub · tier: sentinel · trials: 1"
+
+test_summarize_missing_verdict_warns_with_run_path() {
+    local work="$TEST_ROOT/missing-verdict/work"
+
+    write_meta "$work" false null 2
+    add_row "$work" 1 alpha r1a
+    add_verdict "$work" 1 r1a '{"final":"pass"}'
+    add_row "$work" 1 alpha r1m
+    # no verdict file for r1m
+
+    warning_line "$work" 1 r1m >"$TEST_ROOT/missing-verdict.err.expected"
+    write_expected "$TEST_ROOT/missing-verdict.out.expected" "$HEADER_T2" \
+        "| alpha | 1 | 0 | 1 | 1/1 (100%) |" \
+        "**Overall:** 1/1 determinate runs passed (100%). 1 indeterminate."
+
+    run_script missing-verdict "$work"
+    assert_exit "missing verdict: exits 0" missing-verdict 0
+    assert_stderr_exact "missing verdict: stderr is exactly one warning naming trial-1/r1m/verdict.json" \
+        missing-verdict "$TEST_ROOT/missing-verdict.err.expected"
+    assert_stdout_exact "missing verdict: the table still prints, run counted indeterminate" \
+        missing-verdict "$TEST_ROOT/missing-verdict.out.expected"
+}
+
+# Review Focus 4: some rows determinate, some missing a verdict. One warning
+# per missing run, still exit 0 with a full table.
+test_summarize_mixed_determinate_and_missing_exits_0() {
+    local work="$TEST_ROOT/mixed/work"
+
+    write_meta "$work" false null 2
+    add_row "$work" 1 alpha r1a
+    add_verdict "$work" 1 r1a '{"final":"pass"}'
+    add_row "$work" 1 gamma r1g
+    # no verdict file for r1g
+    add_row "$work" 2 beta r2b
+    add_verdict "$work" 2 r2b '{"final":"fail"}'
+    add_row "$work" 2 gamma r2g
+    # no verdict file for r2g
+
+    {
+        warning_line "$work" 1 r1g
+        warning_line "$work" 2 r2g
+    } >"$TEST_ROOT/mixed.err.expected"
+    write_expected "$TEST_ROOT/mixed.out.expected" "$HEADER_T2" \
+        "| alpha | 1 | 0 | 0 | 1/1 (100%) |" \
+        "| beta | 0 | 1 | 0 | 0/1 (0%) |" \
+        "| gamma | 0 | 0 | 2 | 0/0 (n/a) |" \
+        "**Overall:** 1/2 determinate runs passed (50%). 2 indeterminate."
+
+    run_script mixed "$work"
+    assert_exit "mixed determinate and missing: exits 0" mixed 0
+    assert_stderr_exact "mixed determinate and missing: one warning per missing run, none for determinate runs" \
+        mixed "$TEST_ROOT/mixed.err.expected"
+    assert_stdout_exact "mixed determinate and missing: table counts the determinate rows and the missing ones" \
+        mixed "$TEST_ROOT/mixed.out.expected"
+}
+
+# "indeterminate" is a real grader verdict: no warning, and an
+# all-indeterminate run must still exit 0 (see case b above).
+test_summarize_indeterminate_verdict_does_not_warn() {
+    local work="$TEST_ROOT/indeterminate-quiet/work"
+
+    write_meta "$work" false null 1
+    add_row "$work" 1 alpha r1a
+    add_verdict "$work" 1 r1a '{"final":"indeterminate"}'
+
+    write_expected "$TEST_ROOT/indeterminate-quiet.out.expected" "$HEADER_T1" \
+        "| alpha | 0 | 0 | 1 | 0/0 (n/a) |" \
+        "**Overall:** 0/0 determinate runs passed (n/a). 1 indeterminate."
+
+    run_script indeterminate-quiet "$work"
+    assert_exit "indeterminate verdict: exits 0" indeterminate-quiet 0
+    assert_stderr_empty "indeterminate verdict: nothing on stderr" indeterminate-quiet
+    assert_stdout_exact "indeterminate verdict: counted indeterminate in the table" \
+        indeterminate-quiet "$TEST_ROOT/indeterminate-quiet.out.expected"
+}
+
+test_summarize_unparseable_verdict_warns() {
+    local work="$TEST_ROOT/unparseable/work"
+
+    write_meta "$work" false null 2
+    add_row "$work" 1 alpha r1a
+    add_verdict "$work" 1 r1a 'not json'
+    add_row "$work" 2 alpha r2a
+    add_verdict "$work" 2 r2a '{"final":"pass"}'
+
+    warning_line "$work" 1 r1a >"$TEST_ROOT/unparseable.err.expected"
+    write_expected "$TEST_ROOT/unparseable.out.expected" "$HEADER_T2" \
+        "| alpha | 1 | 0 | 1 | 1/1 (100%) |" \
+        "**Overall:** 1/1 determinate runs passed (100%). 1 indeterminate."
+
+    run_script unparseable "$work"
+    assert_exit "unparseable verdict: exits 0" unparseable 0
+    assert_stderr_exact "unparseable verdict: stderr is exactly one warning naming trial-1/r1a/verdict.json" \
+        unparseable "$TEST_ROOT/unparseable.err.expected"
+    assert_stdout_exact "unparseable verdict: the table still prints, run counted indeterminate" \
+        unparseable "$TEST_ROOT/unparseable.out.expected"
+}
+
+# Valid JSON without a string .final is the same broken-grader signal as a
+# missing file. jq -r would print "null" or "3" for these, so a naive reader
+# that only checks the printed text would swallow them.
+test_summarize_verdict_without_string_final_warns() {
+    local work="$TEST_ROOT/no-string-final/work"
+
+    write_meta "$work" false null 1
+    add_row "$work" 1 alpha r1
+    add_verdict "$work" 1 r1 '{}'
+    add_row "$work" 1 alpha r2
+    add_verdict "$work" 1 r2 '{"final":null}'
+    add_row "$work" 1 alpha r3
+    add_verdict "$work" 1 r3 '{"final":3}'
+    add_row "$work" 1 alpha r4
+    add_verdict "$work" 1 r4 ''
+
+    {
+        warning_line "$work" 1 r1
+        warning_line "$work" 1 r2
+        warning_line "$work" 1 r3
+        warning_line "$work" 1 r4
+    } >"$TEST_ROOT/no-string-final.err.expected"
+    write_expected "$TEST_ROOT/no-string-final.out.expected" "$HEADER_T1" \
+        "| alpha | 0 | 0 | 4 | 0/0 (n/a) |" \
+        "**Overall:** 0/0 determinate runs passed (n/a). 4 indeterminate."
+
+    run_script no-string-final "$work"
+    assert_exit "verdict without string .final: exits 0" no-string-final 0
+    assert_stderr_exact "verdict without string .final: {} / null / number / empty file each warn with their path" \
+        no-string-final "$TEST_ROOT/no-string-final.err.expected"
+    assert_stdout_exact "verdict without string .final: all four counted indeterminate" \
+        no-string-final "$TEST_ROOT/no-string-final.out.expected"
+}
+
+# A row with no run_id never started a run: there is no verdict path to name.
+# It stays a silent indeterminate (reported in the table already).
+test_summarize_empty_run_id_row_does_not_warn() {
+    local work="$TEST_ROOT/empty-run-id/work"
+
+    write_meta "$work" false null 1
+    add_row "$work" 1 alpha r1a
+    add_verdict "$work" 1 r1a '{"final":"pass"}'
+    add_row "$work" 1 gamma null
+    add_row "$work" 1 delta null stopped
+
+    write_expected "$TEST_ROOT/empty-run-id.out.expected" "$HEADER_T1" \
+        "| alpha | 1 | 0 | 0 | 1/1 (100%) |" \
+        "| delta | 0 | 0 | 1 | 0/0 (n/a) |" \
+        "| gamma | 0 | 0 | 1 | 0/0 (n/a) |" \
+        "**Overall:** 1/1 determinate runs passed (100%). 2 indeterminate."
+
+    run_script empty-run-id "$work"
+    assert_exit "empty run_id rows: exits 0" empty-run-id 0
+    assert_stderr_empty "empty run_id rows: nothing on stderr" empty-run-id
+    assert_stdout_exact "empty run_id rows: counted indeterminate in the table" \
+        empty-run-id "$TEST_ROOT/empty-run-id.out.expected"
+}
+
+# A string .final outside the grader enum (pass, fail, indeterminate) is the same
+# broken-grader signal as a missing file. Why: a grader enum rename or re-case
+# (say "PASS") after hours of paid trials was silently folded into
+# indeterminate with exit 0. Each case is one run, so each must warn exactly
+# once, naming its own verdict path. Matching is exact: no case folding, no
+# trimming, and a two-document file must not be read as "fail" or "pass".
+test_summarize_unrecognised_final_string_warns() {
+    local work="$TEST_ROOT/unrecognised-final/work"
+
+    write_meta "$work" false null 1
+    add_row "$work" 1 alpha r1
+    add_verdict "$work" 1 r1 '{"final":"PASS"}'
+    add_row "$work" 1 alpha r2
+    add_verdict "$work" 1 r2 '{"final":"pass "}'
+    add_row "$work" 1 alpha r3
+    add_verdict "$work" 1 r3 '{"final":""}'
+    add_row "$work" 1 alpha r4
+    add_verdict "$work" 1 r4 '{"final":"error"}'
+    add_row "$work" 1 alpha r5
+    add_verdict "$work" 1 r5 '{"final":"fail"}{"final":"pass"}'
+
+    {
+        warning_line "$work" 1 r1
+        warning_line "$work" 1 r2
+        warning_line "$work" 1 r3
+        warning_line "$work" 1 r4
+        warning_line "$work" 1 r5
+    } >"$TEST_ROOT/unrecognised-final.err.expected"
+    write_expected "$TEST_ROOT/unrecognised-final.out.expected" "$HEADER_T1" \
+        "| alpha | 0 | 0 | 5 | 0/0 (n/a) |" \
+        "**Overall:** 0/0 determinate runs passed (n/a). 5 indeterminate."
+
+    run_script unrecognised-final "$work"
+    assert_exit "unrecognised .final string: exits 0" unrecognised-final 0
+    assert_stderr_exact "unrecognised .final string: \"PASS\" / \"pass \" / \"\" / \"error\" / two documents each warn once with their path" \
+        unrecognised-final "$TEST_ROOT/unrecognised-final.err.expected"
+    assert_stdout_exact "unrecognised .final string: the table still prints, all five counted indeterminate" \
+        unrecognised-final "$TEST_ROOT/unrecognised-final.out.expected"
+}
+
+test_summarize_missing_verdict_warns_with_run_path
+test_summarize_mixed_determinate_and_missing_exits_0
+test_summarize_indeterminate_verdict_does_not_warn
+test_summarize_unparseable_verdict_warns
+test_summarize_verdict_without_string_final_warns
+test_summarize_unrecognised_final_string_warns
+test_summarize_empty_run_id_row_does_not_warn
 
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "STATUS: FAILED ($FAILURES failure(s))"

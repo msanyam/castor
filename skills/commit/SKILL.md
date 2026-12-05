@@ -11,7 +11,7 @@ Makes one well-formed commit after the repo's own checks pass. It never pushes a
 
 ## Steps
 
-1. **Verify first.** Run each line of `${CLAUDE_PLUGIN_ROOT}/shared/castor-config list verify`. If that is empty, use the test, lint and type-check commands in the repo's `CLAUDE.md`. If both are empty, say so and continue. Any failure stops here: report it, do not commit. Why: the green gate before ship (spec §4.7).
+1. **Verify first.** Run `${CLAUDE_PLUGIN_ROOT}/shared/castor-config list verify` as its own command. On a non-zero exit, stop and report its stderr. Why: a malformed manifest would otherwise silently skip the repo's configured verify gate and the commit would go ahead. Only empty output with exit 0 means no verify list. Run each line it printed. If there is no list, use the test, lint and type-check commands in the repo's `CLAUDE.md`. If both are empty, say so and continue. Any failure stops here: report it, do not commit. Why: the green gate before ship (spec §4.7).
 2. **Recon in one call**, before staging. Set `w` to the `path` value, or `.` when none, and run git with `-C "$w"`. Git lists untracked paths relative to the worktree, so the loop reads them as `$w/$f`:
 
    ```bash
@@ -22,22 +22,24 @@ Makes one well-formed commit after the repo's own checks pass. It never pushes a
    git -C "$w" diff HEAD
    n=$(git -C "$w" ls-files --others --exclude-standard | wc -l)
    [ "$n" -gt 50 ] && echo "NOTE: $n untracked files, only the first 50 are shown; list the rest with git ls-files --others --exclude-standard"
-   git -C "$w" ls-files --others --exclude-standard | head -50 | while read -r f; do
+   i=0; git -C "$w" ls-files -z --others --exclude-standard | while IFS= read -r -d '' f; do
+     i=$((i+1)); [ "$i" -le 50 ] || break
      printf '\n=== %s (%s bytes) ===\n' "$f" "$(wc -c <"$w/$f")"
      if file --mime "$w/$f" | grep -q charset=binary; then echo '(binary, skipped)'; else head -c 20000 "$w/$f"; fi
    done
    ```
 
    - `git diff HEAD` cannot see untracked files, so the last line prints them. A byte count above 20000 means that file was cut: read the rest before writing the message. Why: untracked files are invisible to the diff, so the message would miss them.
+   - List untracked files with `-z` and count to 50 inside the loop, not with `head`. Why: git quotes special paths without `-z`, and macOS `head` has no `-z`.
    - If `--stat` shows a very large diff, read the stat only and hand content-dependent work to a subagent.
    - Read the branch diff once per session. Re-read only `git diff --cached` after staging a subset, because that is a different, smaller diff.
-3. **Branch guard.** On the base branch (`castor-config get base_branch`, else the branch `origin/HEAD` points at: `git symbolic-ref --short refs/remotes/origin/HEAD` minus `origin/`), stop and offer `git switch -c <name>`. Continue only on a feature branch, or if the user insists.
+3. **Branch guard.** Get the base branch from `${CLAUDE_PLUGIN_ROOT}/shared/base-branch`. On a non-zero exit, stop, show its stderr, and tell the human to set `base_branch` in `.claude/castor.yaml` or run `git remote set-head origin -a`. Why: a guessed base commits to the wrong branch. Why: the script's own "pass a base explicitly" advice is unusable in a skill that takes no argument. On the base branch, stop and offer `git switch -c <name>`. Continue only on a feature branch, or if the user insists.
 4. **Review the diff.** Confirm it holds no debug code, secrets, commented-out blocks or unrelated files. Unstage and flag anything that should not go in.
 5. **Stage** only the files the user named, or everything (`git add -A`) when the user asked for everything. Never run `git status` after `git add`: `git add` fails loudly on its own.
 6. **Message.** Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow it. Add no attribution trailer.
 7. **Commit from a file.** Make a path with `mktemp`, write the message to it with the Write tool, run `git -C <path> commit -F <file>` (plain `git commit -F <file>` when no path), then remove the file. Never pass the message with `-m`. Why: backticks or `$` in a `-m` string corrupt the message or run code.
 
-8. **Ledger.** After a successful commit, append one `commit` line, skipped when `castor-config get ledger` is empty: `w=${path:-.}; l=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger); b=$(git -C "$w" branch --show-current); if [ -n "$l" ] && [ -n "$b" ]; then case $l in /*) ;; *) l="$(dirname "$(git -C "$w" rev-parse --path-format=absolute --git-common-dir)")/$l";; esac; mkdir -p "$(dirname "$l")"; jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$b" --arg o "$(git -C "$w" rev-parse HEAD)" '{ts:$ts,branch:$b,event:"commit",oid:$o}' >> "$l"; fi`. Set `w` in this same command (`path` when given, else `.`). Why: shell variables do not survive between Bash calls, so an unset `w` reads the wrong repo. Quoting and the detached-HEAD skip follow `docs/contract.md` §Ledger. Why: repos without a ledger keep none (implementing-features §5).
+8. **Ledger.** After a successful commit, first run `git -C <path> rev-parse HEAD` (plain `git rev-parse HEAD` when no path) as its own command and check that it succeeded. Substitute the `path` value for `<path>`. Why: `path` is a skill argument, not a shell variable, so a command that names `${path}` reads the oid of whatever repo the session is in. If it fails, stop and report its stderr to the human, and write no ledger line. Why: a failed rev-parse inside `$(...)` wrote a commit line with an empty oid that /improve-agents can never match. Then append one `commit` line, quoted per `docs/contract.md` §Ledger, passing the literal 40-hex sha it printed to `--arg oid`: `"${CLAUDE_PLUGIN_ROOT}/shared/ledger-append" -C <path> commit --arg oid '<the 40-hex sha>'`. Substitute the `path` value for `<path>` in this same command, and leave out `-C <path>` when no path was given. Why: `path` is a skill argument, not a shell variable, so a command that names `${path}` stamps the line with the session's branch instead of the worktree's, or skips it on a detached HEAD. The script skips when no ledger is set or HEAD is detached. Why: one script owns the ledger path, branch skip and quoting (`docs/contract.md` §Ledger). On a non-zero exit, stop, report the script's stderr to the human, do not retry, and do not continue as if the line was written. Why: a lost line reads as zero fixes and a perfect first-try pass rate to agents-improver. Exit 0 with a `skipped` message means nothing was recorded: do not report "ledger appended" for it, and report what the script printed verbatim. Why: a skip and a write both exit 0.
 
 ## When the commit is rejected
 

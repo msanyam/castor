@@ -46,7 +46,7 @@ Why: <the concrete cost here>
 Fix: <the change, placed where the tree items allow>
 ```
 
-The severity is the rubric item's. `<doc section>` names the plan section (`File-tree diff`, `Call-stack trees`, `Contracts`, `Slice 2`); omit it in diff mode.
+The severity is the rubric item's. `<doc section>` names the plan section (`File-tree diff`, `Call-stack trees`, `Contracts`, `Slice 2`); write `Diff` in diff mode. Why: `pr-review` drops a finding with an empty section, so every diff-mode finding would vanish.
 
 End with one verdict line:
 

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# base-branch: print the repo's base branch name, without the "origin/" prefix.
+# Order: base_branch in the main checkout's .claude/castor.yaml (via castor-config),
+# else the branch origin/HEAD points at (only the first "origin/" is stripped, so
+# origin/release/2026 prints release/2026). Takes no arguments; run it inside the repo.
+# Exit 0: printed. Exit 1: neither source is set, or castor-config failed (its
+# stderr passes through, so a broken manifest is not reported as "no base_branch").
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+base="$("$HERE/castor-config" get base_branch)" || exit 1
+if [ -n "$base" ]; then
+  echo "$base"
+  exit 0
+fi
+
+# --quiet keeps the unset case silent, so stderr is left open: a real git failure
+# (not a repo, corrupt ref) then shows its own message instead of being reported
+# as "origin/HEAD is unset". Why: a hidden failure sends the user to fix the
+# wrong thing. No --short: it can print remotes/origin/main when a local
+# origin/main ref also exists.
+if ref="$(git symbolic-ref --quiet refs/remotes/origin/HEAD)" && [ -n "$ref" ]; then
+  echo "${ref#refs/remotes/origin/}"
+  exit 0
+fi
+
+echo "base-branch: no base_branch in .claude/castor.yaml and origin/HEAD is unset; set one or pass a base explicitly" >&2
+exit 1

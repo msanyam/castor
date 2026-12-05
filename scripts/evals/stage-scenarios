@@ -27,7 +27,18 @@ fi
 mkdir -p "$dst"
 cp -R "$src"/. "$dst"/
 
+n=0
 for f in "$dst"/*/checks.sh "$dst"/*/checks-manifest.json "$dst"/*/story.md; do
   [[ -f "$f" ]] || continue
   perl -pi -e 's/superpowers:([a-z0-9][a-z0-9-]*)/castor:$1/g' "$f"
+  n=$((n + 1))
 done
+[[ "$n" -gt 0 ]] || {
+  echo "error: no checks.sh, checks-manifest.json or story.md under $dst/*/" >&2
+  exit 1
+}
+
+# grep exits 2 when a glob matched nothing, so its status is ignored; only its hits matter.
+while IFS= read -r f; do
+  echo "warning: $f still mentions superpowers:" >&2
+done < <(grep -l 'superpowers:' "$dst"/*/checks.sh "$dst"/*/checks-manifest.json "$dst"/*/story.md 2>/dev/null || true)

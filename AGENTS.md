@@ -66,6 +66,8 @@ bash tests/castor/test-skills-and-agents.sh
 bash tests/castor/test-castor-config.sh
 bash tests/castor/test-worktree-scripts.sh
 bash tests/castor/test-contract.sh
+bash tests/castor/test-base-branch.sh
+bash tests/castor/test-ledger-append.sh
 ```
 
 `test-run-baseline-guard.sh` checks the run-root guard in `scripts/evals/run-baseline` and that a dirty `shared/` marks the run dirty. Why: the guard is the only thing stopping eval runs from loading the human's own `CLAUDE.md` again.

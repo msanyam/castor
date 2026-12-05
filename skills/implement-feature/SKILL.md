@@ -72,7 +72,7 @@ Exits:
 
    Wait for approval. An earlier "continue" or "auto-approve" doesn't count. Why: the gate is the one place a human checks the shape before code exists.
 
-   Ledger: per decided item, append one `gate` line, quoted per `docs/contract.md` §Ledger. Here `gate` is `"spec"`; step 5 writes `"slice1"`. Skipped when `castor-config get ledger` is empty: `l=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger); b=$(git branch --show-current); if [ -n "$l" ] && [ -n "$b" ]; then case $l in /*) ;; *) l="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/$l";; esac; mkdir -p "$(dirname "$l")"; jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$b" --arg g '<gate>' --arg i '<item>' --arg d '<accept|reject|change>' '{ts:$ts,branch:$b,event:"gate",gate:$g,item:$i,decision:$d}' >> "$l"; fi`. Add `why` only when the human gave one: `--arg w '<why>'` and `+ {why:$w}`. Why: repos without a ledger keep none (implementing-features §5).
+   Ledger: per decided item, append one `gate` line. Here `gate` is `"spec"`; step 5 writes `"slice1"`. Call `"${CLAUDE_PLUGIN_ROOT}/shared/ledger-append" gate --arg gate '<gate>' --arg item '<item>' --arg decision '<accept|reject|change>' --arg why '<human reason>'`. When the human gave no why, pass `--arg why ''` instead; the script drops it. Why: a model that pastes `'<why or empty>'` literally writes that text as a valid non-empty why. Why: one script owns the ledger path, branch skip and quoting (`docs/contract.md` §Ledger). On a non-zero exit, stop, report its stderr to the human, do not retry, and do not continue as if the line was written. Why: a lost line reads as zero fixes and a perfect first-try pass rate to agents-improver. Exit 0 with a `skipped` message means nothing was recorded: do not report "ledger appended", and report what the script printed verbatim. Why: a skip and a write both exit 0.
 5. **After approval**, loop over the slices n = 1..N. Why: `work-manager` runs one slice per dispatch, so the loop and the human gate live where the human is.
    - Dispatch `castor:work-manager` in the foreground with the prompt `plan=<abs plan path> slice=<n> prior=<abs path of slice n-1's saved report, or none> spec-review=done`. Why: the agent keeps no state of its own, and a missing `spec-review=done` makes it return BLOCKED.
    - Write its report to `.superpowers/sdd/<plan stem>/slice-<n>-report.md`. Why: the next slice reads it as `prior`.
@@ -80,8 +80,8 @@ Exits:
    - After slice 1, hold the human gate: show the Try-it result, the deviations and the line counts, and wait, then append the `gate` line from step 4. On "change", re-dispatch slice 1. Why: slice 1 is the cheapest point to learn the shape is wrong.
 
 6. **Ship**, only after the human says ship. Why: one-shot work is never committed (Phase 3, Unjustified 4).
-   - Run `${CLAUDE_PLUGIN_ROOT}/shared/castor-config list ship`. Each output line is a skill name.
-   - Empty output: use `castor:commit`, then `castor:share-pr`, in that order. Why: an absent key means the caller applies its default (spec D5).
+   - Run `${CLAUDE_PLUGIN_ROOT}/shared/castor-config list ship` as its own command. On a non-zero exit, stop and report its stderr. Why: a malformed manifest would otherwise silently replace the repo's configured ship sequence with the default. Each output line is a skill name.
+   - Empty output with exit 0: use `castor:commit`, then `castor:share-pr`, in that order. Why: an absent key means the caller applies its default (spec D5).
    - Invoke the skills in the order listed, each in the main thread. When one stops or fails, stop and report; do not run the next.
 
 ## Red Flags

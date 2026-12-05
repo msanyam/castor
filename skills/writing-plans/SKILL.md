@@ -179,14 +179,11 @@ If you find issues, fix them inline. No need to re-review — just fix and move 
 ## Execution Handoff
 
 After saving and self-reviewing the plan, link it for your human partner
-to read. If they have already explicitly supplied an execution method, ask
-them to review the plan and confirm it captures what they want; wait for that
-review before implementation, then use the preserved method. Otherwise, ask
-them to review the plan and choose an execution method before implementation.
-
-**When an execution method has already been supplied:**
+to read. Ask them to review the plan and confirm it captures what they want;
+wait for that review before implementation. Subagent-driven development is
+the only execution method, so there is no method to choose.
 
 **"Plan complete and saved to `docs/superpowers/plans/<filename>.md`. Please review the plan. Does it capture what you want?"**
 
-**If Subagent-driven chosen:**
-- **REQUIRED SUB-SKILL:** Use superpowers:subagent-driven-development
+**After the review:**
+- **REQUIRED SUB-SKILL:** Use castor:subagent-driven-development

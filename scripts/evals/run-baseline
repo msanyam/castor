@@ -18,6 +18,10 @@ EVALS_DIR="${CASTOR_EVALS_DIR:-$CASTOR_ROOT/evals}"
 # CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, and Gauntlet's grader
 # prefers that token over ANTHROPIC_API_KEY.
 CREDENTIAL=opus5_sub
+CODING_AGENT=claude
+TIER=sentinel
+# The plugin paths whose change makes a baseline dirty (snapshot_castor, check_drift).
+PLUGIN_PATHS=(skills agents hooks shared .claude-plugin)
 GRADER_MODEL=claude-sonnet-5
 
 # Run dirs live outside $HOME. Why: Claude Code loads CLAUDE.md, .claude/CLAUDE.md
@@ -68,11 +72,12 @@ preflight() {
   # a Homebrew claude that hung at exec made a run indeterminate after 4.5
   # minutes of paid grader time.
   claude_responds || die "'$(command -v claude) --version' did not answer within 10s; put a working claude first on PATH"
-  oauth_token_configured || die "no CLAUDE_CODE_OAUTH_TOKEN in the environment or $EVALS_DIR/.env; run 'claude setup-token' (see AGENTS.md, Evals)"
+  oauth_token_configured || die "no CLAUDE_CODE_OAUTH_TOKEN starting with sk-ant-oat in the environment or $EVALS_DIR/.env; run 'claude setup-token' (see AGENTS.md, Evals)"
 }
 
-# True when a subscription token is exported or set in evals/.env, which bun
-# loads for the harness (an exported value wins). Never print it. Why: on
+# True when a subscription token (prefix sk-ant-oat) is exported or set in
+# evals/.env, which bun loads for the harness (an exported value wins). Never
+# print it. Why: on
 # 2026-11-08 evals/.env held a 7-character placeholder, which would have failed
 # only after staging, inside every run.
 oauth_token_configured() {
@@ -144,7 +149,7 @@ snapshot_castor() {
   local porcelain
   CASTOR_REV="$(git -C "$CASTOR_ROOT" rev-parse HEAD)" || die "git rev-parse HEAD failed in $CASTOR_ROOT (work dir: $WORK)"
   [ -n "$CASTOR_REV" ] || die "git rev-parse HEAD returned nothing in $CASTOR_ROOT (work dir: $WORK)"
-  porcelain="$(git -C "$CASTOR_ROOT" status --porcelain -- skills agents hooks shared .claude-plugin)" || die "git status failed in $CASTOR_ROOT (work dir: $WORK)"
+  porcelain="$(git -C "$CASTOR_ROOT" status --porcelain -- "${PLUGIN_PATHS[@]}")" || die "git status failed in $CASTOR_ROOT (work dir: $WORK)"
   PLUGIN_DIRTY=false
   [ -z "$porcelain" ] || PLUGIN_DIRTY=true
 }
@@ -159,16 +164,21 @@ write_meta() {
     --arg castor_rev "$CASTOR_REV" \
     --argjson castor_dirty "$PLUGIN_DIRTY" \
     --arg evals_rev "$evals_rev" \
+    --arg coding_agent "$CODING_AGENT" \
     --arg credential "$CREDENTIAL" \
+    --arg tier "$TIER" \
     --argjson trials "$TRIALS" \
     --argjson scenarios "$scen_json" \
     '{date: $date, castor_rev: $castor_rev, castor_dirty: $castor_dirty, evals_rev: $evals_rev,
-      coding_agent: "claude", credential: $credential, tier: "sentinel",
+      coding_agent: $coding_agent, credential: $credential, tier: $tier,
       trials: $trials, scenarios: $scenarios}' > "$1"
 }
 
 # Sample the real host into the JSON shape QUORUM_HOST_STATS_PROBE_FIXTURE
-# expects (all numbers; every field except load1 an integer).
+# expects (all numbers; every field except load1 an integer). Every step that
+# matters checks its own status and returns 1. Why: run_trial runs on the left of
+# `||` in main, and bash ignores set -e for the whole body of such a function, so
+# a failing step would otherwise let the paid trial start on a bad fixture.
 write_host_stats() {
   local out="$1" page pages swap load1 mem_total procs pid_max disk_free disk_total
   # A failed probe leaves its value empty (|| true); need_number then dies naming it.
@@ -189,16 +199,16 @@ write_host_stats() {
   pid_max="$(sysctl -n kern.maxproc)" || true
   disk_free="$(df -k "$WORK" | awk 'NR == 2 { printf "%.0f", $4 * 1024 }')" || true
   disk_total="$(df -k "$WORK" | awk 'NR == 2 { printf "%.0f", $2 * 1024 }')" || true
-  need_number load1 "$load1" decimal
-  need_number page_size "$page"
-  need_number free_inactive_speculative_pages "$pages"
-  need_number mem_total_bytes "$mem_total"
-  need_number swap_total_bytes "${swap% *}"
-  need_number swap_used_bytes "${swap#* }"
-  need_number process_count "$procs"
-  need_number pid_max "$pid_max"
-  need_number disk_free_bytes "$disk_free"
-  need_number disk_total_bytes "$disk_total"
+  need_number load1 "$load1" decimal || return 1
+  need_number page_size "$page" || return 1
+  need_number free_inactive_speculative_pages "$pages" || return 1
+  need_number mem_total_bytes "$mem_total" || return 1
+  need_number swap_total_bytes "${swap% *}" || return 1
+  need_number swap_used_bytes "${swap#* }" || return 1
+  need_number process_count "$procs" || return 1
+  need_number pid_max "$pid_max" || return 1
+  need_number disk_free_bytes "$disk_free" || return 1
+  need_number disk_total_bytes "$disk_total" || return 1
   jq -n \
     --argjson load1 "$load1" \
     --argjson avail "$((pages * page))" \
@@ -211,7 +221,10 @@ write_host_stats() {
     --argjson disk_total "$disk_total" \
     '{load1: $load1, mem_available_bytes: $avail, mem_total_bytes: $mem_total,
       swap_used_bytes: $swap_used, swap_total_bytes: $swap_total, process_count: $procs,
-      pid_max: $pid_max, disk_free_bytes: $disk_free, disk_total_bytes: $disk_total}' > "$out"
+      pid_max: $pid_max, disk_free_bytes: $disk_free, disk_total_bytes: $disk_total}' > "$out" || {
+    echo "error: host stats: writing $out failed" >&2
+    return 1
+  }
 }
 
 # need_number <metric> <value> [decimal]: die unless value is a non-negative
@@ -223,34 +236,44 @@ need_number() {
   [[ "$2" =~ $re ]] || die "host stats: $1 is empty or non-numeric: '$2'"
 }
 
+# Every step checks its own status and returns 1. Why: main calls run_trial on
+# the left of `||`, so bash ignores set -e inside it; without these checks a
+# failed host-stats step would not stop the paid bun trial from starting.
 run_trial() {
   local t="$1" scen_args=()
   [ -z "$SCENARIOS" ] || scen_args=(--scenarios "$SCENARIOS")
   # Why: /Users/Shared is world-writable and a run takes hours, so a CLAUDE.md
   # planted mid-run would contaminate the remaining trials.
-  refuse_instruction_files "$WORK"
-  echo "trial $t/$TRIALS: $WORK/trial-$t"
+  refuse_instruction_files "$WORK" || return 1
+  echo "trial $t/$TRIALS: $WORK/trial-$t" || return 1
   if [ "$(uname)" = Darwin ]; then
-    write_host_stats "$WORK/host-stats-$t.json"
-    export QUORUM_HOST_STATS_PROBE_FIXTURE="$WORK/host-stats-$t.json"
+    write_host_stats "$WORK/host-stats-$t.json" || {
+      echo "error: trial $t: host stats failed; not starting the trial" >&2
+      return 1
+    }
+    export QUORUM_HOST_STATS_PROBE_FIXTURE="$WORK/host-stats-$t.json" || return 1
   fi
   # bun loads evals/.env only from its cwd, and quorum resolves paths against it.
+  # Last command: its status (or cd's failure) is the function's return status.
   (cd "$EVALS_DIR" && SUPERPOWERS_ROOT="$CASTOR_ROOT" bun run quorum run-all \
-    --coding-agents claude --credentials "$CREDENTIAL" --grader-model "$GRADER_MODEL" \
-    --tier sentinel \
+    --coding-agents "$CODING_AGENT" --credentials "$CREDENTIAL" --grader-model "$GRADER_MODEL" \
+    --tier "$TIER" \
     --scenarios-root "$WORK/scenarios" --out-root "$WORK/trial-$t" --jobs 2 \
     ${scen_args[@]+"${scen_args[@]}"})
 }
 
 # The run takes hours on a live worktree. If HEAD moved or the plugin paths
-# went dirty, stamp the baseline dirty so "dirty: no" means "unchanged".
+# went dirty, stamp the baseline dirty so "dirty: no" means "unchanged". One
+# condition gates both the mark and the warning. Why: a run that started dirty
+# already has castor_dirty: true from write_meta, so re-marking it does nothing.
 check_drift() {
-  local start_rev="$CASTOR_REV"
+  local start_rev="$CASTOR_REV" start_dirty="$PLUGIN_DIRTY" paths
   snapshot_castor
-  if [ "$CASTOR_REV" != "$start_rev" ] || [ "$PLUGIN_DIRTY" = true ]; then
+  if [ "$CASTOR_REV" != "$start_rev" ] || { [ "$start_dirty" = false ] && [ "$PLUGIN_DIRTY" = true ]; }; then
     jq '.castor_dirty = true' "$WORK/meta.json" > "$WORK/meta.json.tmp"
     mv "$WORK/meta.json.tmp" "$WORK/meta.json"
-    echo "warning: castor changed during the run (HEAD or skills/agents/hooks/.claude-plugin); baseline marked dirty" >&2
+    paths="$(IFS=/; echo "${PLUGIN_PATHS[*]}")"
+    echo "warning: castor changed during the run (HEAD or $paths); baseline marked dirty" >&2
   fi
 }
 
@@ -297,7 +320,7 @@ main() {
   trap 'exit 130' INT TERM
   local t
   for ((t = 1; t <= TRIALS; t++)); do
-    run_trial "$t"
+    run_trial "$t" || die "trial $t failed (work dir: $WORK); summarize finished trials with scripts/evals/summarize-baseline $WORK"
   done
   check_drift
   write_baseline

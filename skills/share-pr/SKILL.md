@@ -18,20 +18,21 @@ Run in parallel:
 ```bash
 git branch --show-current
 git status --porcelain
-${CLAUDE_PLUGIN_ROOT}/shared/castor-config get base_branch
+${CLAUDE_PLUGIN_ROOT}/shared/base-branch
 ```
 
-- **Base.** Use `base_branch` from the output. If it is empty, use the branch `origin/HEAD` points at (`git symbolic-ref --short refs/remotes/origin/HEAD`, minus `origin/`). If that fails too, stop and ask the human which branch the PR targets.
+- **Base.** Use the branch name `shared/base-branch` printed. On a non-zero exit, show its stderr, tell the human to set `base_branch` in `.claude/castor.yaml` or run `git remote set-head origin -a`, then ask which branch the PR targets. Why: a guessed base opens a PR against the wrong branch. Why: the script's own "pass a base explicitly" advice is unusable in a skill that takes no argument.
 - **Stop on the base branch.** If the current branch is the base, stop and ask for a feature branch.
 - **Stop on a dirty tree.** Tell the human to run `castor:commit` first.
-- **Stop when nothing is ahead.** If `git log --oneline origin/<base>..HEAD` is empty, stop.
+- **Stop when nothing is ahead.** Run `git rev-parse --verify origin/<base>` first. On a non-zero exit, stop and show its stderr: the base was never fetched. Then run `git rev-list --count origin/<base>..HEAD` and stop only when it prints 0. Why: git's error on a missing ref leaves stdout empty, which reads as "nothing ahead".
 
 ## 2. Detect an existing PR and choose the path
 
 ```bash
-gh pr view --json number,title,body,state,url,baseRefName,headRefOid 2>/dev/null
+gh pr view --json number,title,body,state,url,baseRefName,headRefOid
 ```
 
+- **A non-zero exit.** If stderr contains `no pull requests found`, there is no PR: **create**. Any other non-zero exit: stop and show gh's stderr. Why: an auth or network failure read as "no PR" opens a duplicate PR.
 - No PR, or a CLOSED or MERGED one: **create**. Why: the source skill found a closed or merged PR is not usable for the branch.
 - An OPEN PR: **update**. Keep its `baseRefName` as the base, and record `headRefOid` now as `prev`, before any push. Why: after the push the remote head is the local head, so a range from it is empty and the body would never update.
 

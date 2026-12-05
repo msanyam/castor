@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# ledger-append [-C <dir>] <event> [--arg <key> <value>]... [--argjson <key> <json>]...
+# Append one JSON line {ts,branch,event,...pairs} to the ledger named by
+# `castor-config get ledger`. -C defaults to ".". A relative ledger path resolves
+# against the repo root (parent of the absolute git common dir), so every worktree
+# writes the same file; an absolute path is used as is. `--arg why ''` is dropped,
+# every other value reaches jq verbatim; no cap on pairs.
+#
+# Keys match ^[a-z_]+$ in every locale. Why: under LC_ALL=en_US.UTF-8 on bash 3.2
+# the range [a-z] matches uppercase, so `--arg BadKey x` was accepted; the check
+# spells the letters out instead of using a range.
+# ts, branch and event are reserved, and a key may be given once. Why: `--arg ts
+# FORGED` and `--arg why a --arg why b` were silently dropped or half-kept, and the
+# caller never learned its value was not recorded.
+#
+# The append is serialized with a `mkdir <ledger>.lock` lock (50 retries, 0.1 s
+# apart, ~5 s), and the line is built before the lock is taken. Why: bash `printf
+# >>` splits a line over ~1 KB into several write() calls, so concurrent
+# worktrees interleave and splice two JSON objects into one corrupt line that every
+# later reader (agents-improver) hits; flock does not exist on macOS. Building first
+# means a jq failure never touches the lock or the file.
+#
+# Exit codes and output:
+#   0  written: stdout `ledger-append: wrote <event> to <ledger path>`.
+#   0  skipped, no `ledger` key: stdout `ledger-append: skipped (no ledger configured)`.
+#   0  skipped, detached HEAD: stderr `ledger-append: skipped: detached HEAD, <event>
+#      NOT recorded`. Why: a skip that looked identical to a write (exit 0, no
+#      output) let an agent report "ledger appended" when nothing was recorded; with
+#      a ledger configured the lost line matters, so that skip goes to stderr.
+#   1  cd, git, castor-config, date, jq, lock or write failure (stderr says which).
+#      An empty timestamp is a date failure. Why: `$(date ...)` failing inside a
+#      command substitution yields an empty ts that would be written as valid JSON.
+#      A lock held for ~5 s is a failure too; the message names the lock directory.
+#   2  usage, with one cause line before the usage line: bad key, reserved key,
+#      duplicate key, unknown argument, short --arg or --argjson, -C without a
+#      directory (an empty one too: `cd ""` is a silent no-op in bash), or no event.
+#      Why: a bare usage line left the caller unable to tell what was wrong.
+# Needs bash 3.2+, jq, git >= 2.31 (--path-format).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+# usage <cause>: print the cause, then the usage line, exit 2.
+usage() {
+  echo "ledger-append: $1" >&2
+  echo "usage: ledger-append [-C <dir>] <event> [--arg <key> <value>]... [--argjson <key> <json>]..." >&2
+  exit 2
+}
+
+dir=.
+if [ "$#" -ge 1 ] && [ "$1" = "-C" ]; then
+  { [ "$#" -ge 2 ] && [ -n "$2" ]; } || usage "-C needs a directory"
+  dir=$2
+  shift 2
+fi
+{ [ "$#" -ge 1 ] && [ -n "$1" ]; } || usage "event is required"
+event=$1
+shift
+
+# Pairs go into one array so a value never passes through word splitting.
+# Why: a why or deviation holding spaces, quotes or $ must reach jq unchanged.
+pairs=()
+# Space-delimited keys already seen (bash 3.2 has no associative arrays).
+seen=" "
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --arg)
+      [ "$#" -ge 3 ] || usage "--arg needs <key> <value>"
+      ;;
+    --argjson)
+      [ "$#" -ge 3 ] || usage "--argjson needs <key> <json>"
+      ;;
+    *) usage "unknown argument '$1'" ;;
+  esac
+  flag=$1
+  key=$2
+  value=$3
+  # The letters are spelled out, not a range. Why: see the header.
+  case "$key" in *[!abcdefghijklmnopqrstuvwxyz_]* | "") usage "key '$key' must match ^[a-z_]+\$" ;; esac
+  case "$key" in
+    ts | branch | event) usage "key '$key' is reserved (ts, branch and event are set by the script)" ;;
+  esac
+  case "$seen" in *" $key "*) usage "key '$key' given twice" ;; esac
+  seen="$seen$key "
+  shift 3
+  if [ "$flag" = "--arg" ] && [ "$key" = "why" ] && [ -z "$value" ]; then
+    continue
+  fi
+  pairs+=("$flag" "$key" "$value")
+done
+
+# One cd, then castor-config, rev-parse and branch all resolve from the same cwd.
+# Why: castor-config reads the repo from cwd, so two resolutions could stamp one
+# repo's ledger with another's branch.
+cd "$dir" || {
+  echo "ledger-append: cannot cd to '$dir'" >&2
+  exit 1
+}
+
+ledger="$("$HERE/castor-config" get ledger)" || {
+  echo "ledger-append: castor-config get ledger failed" >&2
+  exit 1
+}
+if [ -z "$ledger" ]; then
+  echo "ledger-append: skipped (no ledger configured)"
+  exit 0
+fi
+
+branch="$(git branch --show-current)" || {
+  echo "ledger-append: git branch --show-current failed" >&2
+  exit 1
+}
+if [ -z "$branch" ]; then
+  echo "ledger-append: skipped: detached HEAD, $event NOT recorded" >&2
+  exit 0
+fi
+
+case "$ledger" in
+  /*) ;;
+  *)
+    common="$(git rev-parse --path-format=absolute --git-common-dir)" || {
+      echo "ledger-append: git rev-parse --git-common-dir failed" >&2
+      exit 1
+    }
+    ledger="$(dirname "$common")/$ledger"
+    ;;
+esac
+
+# An empty ts is an error, not a line. Why: see the header.
+ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || ts=""
+if [ -z "$ts" ]; then
+  echo "ledger-append: date failed; no timestamp" >&2
+  exit 1
+fi
+
+# ${pairs[@]+...} keeps an empty array legal under set -u on bash 3.2.
+# The jq output goes to a variable first, so a failed jq never leaves a partial line.
+# Why: the ledger is append-only and a partial line corrupts every later reader.
+line="$(jq -nc \
+  --arg ts "$ts" \
+  --arg branch "$branch" \
+  --arg event "$event" \
+  ${pairs[@]+"${pairs[@]}"} \
+  '{ts:$ts,branch:$branch,event:$event} + ($ARGS.named | del(.ts,.branch,.event))')" || {
+  echo "ledger-append: jq failed to build the line" >&2
+  exit 1
+}
+
+mkdir -p "$(dirname "$ledger")" || {
+  echo "ledger-append: cannot create directory for '$ledger'" >&2
+  exit 1
+}
+
+# Take the lock. A failed mkdir with no lock directory present is not contention
+# (permissions, read-only fs), so it fails at once instead of waiting 5 s and
+# blaming a holder. Why: a wrong "could not lock after 5s" message sends the caller
+# hunting for a process that does not exist.
+lock="$ledger.lock"
+tries=0
+while ! err="$(mkdir "$lock" 2>&1)"; do
+  if [ ! -e "$lock" ]; then
+    # Released since the failed mkdir (retry now), or mkdir itself is broken.
+    if err="$(mkdir "$lock" 2>&1)"; then break; fi
+    [ -e "$lock" ] || {
+      echo "ledger-append: cannot create lock '$lock': $err" >&2
+      exit 1
+    }
+  fi
+  if [ "$tries" -ge 50 ]; then
+    echo "ledger-append: could not lock $lock after 5s; if no other ledger-append is running, remove it" >&2
+    exit 1
+  fi
+  tries=$((tries + 1))
+  sleep 0.1
+done
+trap 'rmdir "$lock" 2>/dev/null' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+rc=0
+printf '%s\n' "$line" >>"$ledger" || rc=$?
+
+# Release right after the append, and drop the traps. Why: a trap left armed would
+# rmdir a lock another writer has taken since.
+rmdir "$lock" 2>/dev/null || true
+trap - EXIT INT TERM
+
+if [ "$rc" -ne 0 ]; then
+  echo "ledger-append: cannot append to '$ledger'" >&2
+  exit 1
+fi
+echo "ledger-append: wrote $event to $ledger"

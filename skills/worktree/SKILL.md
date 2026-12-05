@@ -12,15 +12,20 @@ A `git worktree` checks out tracked files only. Env files and installed dependen
 
 ```bash
 ${CLAUDE_PLUGIN_ROOT}/skills/worktree/scripts/create <branch> [base-ref] [--no-setup]
+${CLAUDE_PLUGIN_ROOT}/skills/worktree/scripts/create <name> <ref> --detach [--no-setup]
 ```
 
 - Makes `<main checkout>/.worktrees/<branch with / replaced by ->`. The last stdout line is the absolute path; report it and the branch to the user.
 - Never run `git worktree add` by hand. Why: git reads the slash in `feat/foo` as a directory, nests the worktree under `.worktrees/feat/`, and leaves that empty parent behind at removal.
 - It works from inside another worktree and still lands flat under the main checkout. Why: a worktree made from inside another would nest under it.
-- The base defaults to `origin/<base_branch>` from the manifest, else the branch `origin/HEAD` points at. An existing branch is checked out as is, and the base is ignored.
+- The base defaults to `origin/<branch>` where `shared/base-branch` names the branch: `base_branch` from the manifest, else the branch `origin/HEAD` points at. With neither, it exits 1; pass a base-ref. Why: guessing a base would branch from the wrong commit without saying so. An existing branch is checked out as is, and the base is ignored.
+- `--detach` checks `<ref>` out under `.worktrees/<name>` with no branch, and needs a non-empty ref (exit 2 without it). Use it for a throwaway worktree such as a PR review. Why: a named branch outlives `git worktree remove` and serves stale code to the next review.
+- For a PR review, pass `--no-setup` with `--detach`. Why: `setup` runs the install command from the manifest, and a PR worktree holds PR-controlled content, so running it would run the PR author's code (`code-reviewer` forbids running setup in a PR worktree).
+- `--detach` does not fetch, so the ref must already be local (an oid, or a ref the caller fetched). Why: `--detach` is for a ref the caller already has, and the default-base path is the only place `create` fetches.
+- A base-ref or ref starting with `-` exits 2. Why: git would read it as an option, and `create feat/q --orphan` would otherwise make an orphan branch.
 - It refuses when `.worktrees/` is not gitignored: add `.worktrees/` to `.gitignore` first. Why: otherwise every worktree shows as untracked in the main checkout.
 - It exits 2 on an empty branch, a leading `-`, any `..`, or a name `git check-ref-format --branch` rejects. Why: the name becomes a path and a git argument.
-- It runs `setup` unless `--no-setup` is given. If setup fails, the worktree already exists and a rerun of `create` says so; recover with `setup <path>`. Why: otherwise the user is stuck with a half-set-up worktree.
+- It runs `setup` unless `--no-setup` is given. If setup fails, `create` exits 1, still prints the path as the last stdout line, and names `setup <path>` as the rerun on stderr. Rerun `setup <path>` after fixing, not `create`. Why: otherwise the path is lost and the user is stuck with a half-set-up worktree.
 
 ## Setup
 
@@ -49,7 +54,7 @@ worktree:
   setup: scripts/worktree-extra.sh
 ```
 
-Items cannot contain commas.
+An item that contains a comma must be double-quoted: `install: ["a, b", c]` is two items.
 
 ## The manifest is code
 

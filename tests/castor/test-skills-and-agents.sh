@@ -29,8 +29,10 @@ AGENT_BYTES_MAX=16384
 WRITE_AGENTS="test-writer code-writer agents-improver"
 ORCHESTRATORS="work-manager code-reviewer agents-improver"
 # Agents that must name their own convention file within the first 20 body
-# lines. Later slices append lld-reviewer, lld-writer and the rest. Why: C4, so a
-# repo can add per-agent conventions without editing the plugin.
+# lines. Later slices append lld-reviewer, lld-writer and the rest.
+# Why: each agent reads .claude/castor/<agent>.md first (for example
+# `agents/lld-reviewer.md` `## Before reviewing`), so a repo can add per-agent
+# conventions without editing the plugin.
 CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver"
 # Paths that must stay free of local paths and emails; absent paths are skipped.
 # Why: the repo is public.
@@ -245,7 +247,7 @@ else
   fail "no /Users/, /home/ or email address in skills and agents (no files found)"
 fi
 
-# --- convention file named in the first 20 body lines (C4) -----------------
+# --- convention file named in the first 20 body lines (agents/lld-reviewer.md `## Before reviewing`) -----------------
 for base in $CONVENTION_AGENTS; do
   f="$AGENTS_DIR/$base.md"
   if [ ! -f "$f" ]; then
@@ -342,8 +344,9 @@ else
   fail "agents/lld-writer.md references shared/lld-rubric.md"
 fi
 
-# Both rubric readers carry the C5 exit. Why: a run without its rubric looks clean
-# and is not (spec D4).
+# Both rubric readers carry the BLOCKED exit (`agents/lld-reviewer.md` `## Rubric`,
+# `agents/lld-writer.md` `## Before writing`). Why: a run without its rubric looks
+# clean and is not (spec D4).
 for base in lld-reviewer lld-writer; do
   if [ -f "$AGENTS_DIR/$base.md" ] \
       && grep -qF '## Status: BLOCKED (rubric unreadable)' "$AGENTS_DIR/$base.md"; then
@@ -363,8 +366,8 @@ else
   fail "shared/lld-rubric.md has exactly $RUBRIC_COUNT_EXPECTED rubric items (found ${rubric_count:-none})"
 fi
 
-# --- C8 absence checks: every path the Phase 7 cut deletes stays deleted ----
-# Spec §4.11 marks each of these delete.
+# --- absence checks: every path the Phase 7 cut deletes stays deleted ----
+# docs/castor/specs/2026-12-01-phases-4-7.md `### 4.11 Phase 7 keep/delete` marks each of these delete.
 for rel in \
     tests/claude-code/test-executing-plans-scripts.sh \
     skills/executing-plans \

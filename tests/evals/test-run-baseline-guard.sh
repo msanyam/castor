@@ -586,6 +586,483 @@ test_snapshot_castor_dirty_shared_file_marks_dirty() {
     assert_true "an uncommitted shared/x reports PLUGIN_DIRTY=true" \
         grep -Fqx "PLUGIN_DIRTY=true" "$OUT_DIR/snap_shared.out"
 }
+
+# ---------------------------------------------------------------------------
+# Task 5.1 guards: drift, baseline write, preflight token and claude, host stats.
+# Every fake binary lives under $TEST_ROOT (via new_root), which the EXIT trap
+# above removes after its safety check. Nothing here runs a real claude, reaches
+# the network, or touches /Users/Shared: only the functions are called, never
+# main. Why: each guard protects paid eval runs or secrets, and a suite that
+# needs real services is broken.
+# ---------------------------------------------------------------------------
+
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+# assert_stderr_not_contains <description> <name> <needle>
+assert_stderr_not_contains() {
+    local description="$1"
+    local name="$2"
+    local needle="$3"
+
+    if grep -Fq -- "$needle" "$OUT_DIR/$name.err"; then
+        fail "$description"
+        echo "    expected stderr NOT to contain: $needle"
+        sed 's/^/      stderr: /' "$OUT_DIR/$name.err"
+    else
+        pass "$description"
+    fi
+}
+
+# assert_stdout_has_line <description> <name> <line>
+assert_stdout_has_line() {
+    local description="$1"
+    local name="$2"
+    local line="$3"
+
+    if grep -Fqx -- "$line" "$OUT_DIR/$name.out"; then
+        pass "$description"
+    else
+        fail "$description"
+        echo "    expected stdout to have the line: $line"
+        sed 's/^/      stdout: /' "$OUT_DIR/$name.out"
+    fi
+}
+
+# make_seed_repo <repo>: a git repo with one commit and no plugin paths.
+make_seed_repo() {
+    local repo="$1"
+
+    mkdir -p "$repo"
+    git -C "$repo" init -q
+    git -C "$repo" config user.email "test@example.invalid"
+    git -C "$repo" config user.name "test"
+    git -C "$repo" config commit.gpgsign false
+    printf 'x\n' >"$repo/seed.txt"
+    git -C "$repo" add seed.txt
+    git -C "$repo" commit -q -m "seed"
+}
+
+# write_meta_fixture <work> <castor_dirty: true|false>: the meta.json that
+# write_meta would have left, reduced to the field check_drift edits.
+write_meta_fixture() {
+    mkdir -p "$1"
+    jq -n --argjson dirty "$2" '{castor_dirty: $dirty}' >"$1/meta.json"
+}
+
+# meta_castor_dirty <work>: prints the castor_dirty value in <work>/meta.json.
+meta_castor_dirty() {
+    jq -r '.castor_dirty' "$1/meta.json"
+}
+
+# run_drift <name> <repo> <work> [mutation]: mirrors main. snapshot_castor takes
+# the start state, <mutation> (a shell snippet, default no-op) changes the repo,
+# then check_drift runs. Stdout carries start_dirty=/end_dirty= so a case can
+# prove its starting state instead of assuming it.
+run_drift() {
+    run_in_sourced "$1" \
+        'CASTOR_ROOT="$2"; WORK="$3"; snapshot_castor; echo "start_dirty=$PLUGIN_DIRTY"; eval "$4"; check_drift; echo "end_dirty=$PLUGIN_DIRTY"' \
+        "$2" "$3" "${4:-:}"
+}
+
+# check_drift: a moved HEAD must mark the baseline dirty and warn. Why: a run
+# takes hours on a live worktree, and "dirty: no" must mean "unchanged".
+test_check_drift_head_moved_marks_dirty_and_warns() {
+    local root repo work
+    root="$(new_root drift_head)"
+    repo="$root/repo"
+    work="$root/work"
+    make_seed_repo "$repo"
+    write_meta_fixture "$work" false
+
+    run_drift drift_head "$repo" "$work" \
+        'git -C "$CASTOR_ROOT" commit --allow-empty -q -m moved'
+    assert_exit "check_drift after a new commit exits 0" drift_head 0
+    assert_stdout_has_line "the run started clean" drift_head "start_dirty=false"
+    assert_true "meta.json castor_dirty becomes true when HEAD moved" \
+        test "$(meta_castor_dirty "$work")" = true
+    assert_stderr_contains "a warning is printed when HEAD moved" drift_head "warning"
+}
+
+# check_drift: clean at start, dirty plugin path at the end. Why: an uncommitted
+# edit under a loaded path changes what the agent ran against.
+test_check_drift_clean_to_dirty_warns() {
+    local root repo work
+    root="$(new_root drift_dirty)"
+    repo="$root/repo"
+    work="$root/work"
+    make_seed_repo "$repo"
+    write_meta_fixture "$work" false
+
+    run_drift drift_dirty "$repo" "$work" \
+        'mkdir -p "$CASTOR_ROOT/shared" && : >"$CASTOR_ROOT/shared/x"'
+    assert_exit "check_drift after a clean-to-dirty change exits 0" drift_dirty 0
+    assert_stdout_has_line "the run started clean" drift_dirty "start_dirty=false"
+    assert_stdout_has_line "the run ended dirty" drift_dirty "end_dirty=true"
+    assert_true "meta.json castor_dirty becomes true when the tree went dirty" \
+        test "$(meta_castor_dirty "$work")" = true
+    assert_stderr_contains "a warning is printed when the tree went dirty" drift_dirty "warning"
+}
+
+# check_drift: a run that started dirty and stayed dirty at the same HEAD did
+# not drift. Why: write_meta already recorded castor_dirty=true, so a warning
+# would claim a change that did not happen and cry wolf on every dirty-tree run.
+test_check_drift_dirty_at_start_and_end_no_warning() {
+    local root repo work
+    root="$(new_root drift_both)"
+    repo="$root/repo"
+    work="$root/work"
+    make_seed_repo "$repo"
+    touch_file "$repo/shared/x"
+    write_meta_fixture "$work" true
+
+    run_drift drift_both "$repo" "$work"
+    assert_exit "check_drift on an unchanged dirty tree exits 0" drift_both 0
+    # Proves the case is not vacuous: both snapshots really saw a dirty tree.
+    assert_stdout_has_line "the run started dirty" drift_both "start_dirty=true"
+    assert_stdout_has_line "the run ended dirty" drift_both "end_dirty=true"
+    assert_stderr_not_contains "no warning is printed" drift_both "warning"
+    assert_true "meta.json castor_dirty stays true" \
+        test "$(meta_castor_dirty "$work")" = true
+}
+
+# check_drift: the warning must name every watched path, including shared/.
+# Why: shared/ is loaded by agents at run time, so a human reading the warning
+# must be told it is watched. The paths are joined by "/" per the plan.
+test_check_drift_warning_names_shared() {
+    local root repo work
+    root="$(new_root drift_names)"
+    repo="$root/repo"
+    work="$root/work"
+    make_seed_repo "$repo"
+    write_meta_fixture "$work" false
+
+    run_drift drift_names "$repo" "$work" \
+        'mkdir -p "$CASTOR_ROOT/shared" && : >"$CASTOR_ROOT/shared/x"'
+    assert_stderr_contains "the warning names shared" drift_names "shared"
+    assert_stderr_contains "the warning lists the paths joined by / in PLUGIN_PATHS order" \
+        drift_names "skills/agents/hooks/shared/.claude-plugin"
+}
+
+# write_baseline: a failed summarize must leave no .baseline.* temp file behind
+# and exit 1. Why: a leftover tmp file in the tracked docs/evals tree poisons
+# the next run. The stub summarize-baseline records that it ran, which proves
+# write_baseline got as far as creating its tmp file.
+test_write_baseline_summarize_failure_leaves_no_tmp() {
+    local root castor work baseline_dir
+    root="$(new_root wb_fail)"
+    castor="$root/castor"
+    work="$root/work"
+    baseline_dir="$castor/docs/evals"
+    mkdir -p "$castor/scripts/evals" "$work"
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        printf '%s\n' ': >"$(dirname "$0")/ran"'
+        printf '%s\n' 'exit 1'
+    } >"$castor/scripts/evals/summarize-baseline"
+    chmod +x "$castor/scripts/evals/summarize-baseline"
+
+    run_in_sourced wb_fail \
+        'CASTOR_ROOT="$2"; WORK="$3"; BASELINE="$2/docs/evals/baseline-test.md"; write_baseline' \
+        "$castor" "$work"
+    assert_exit "write_baseline with a failing summarize exits 1" wb_fail 1
+    assert_true "the stub summarize-baseline was reached" \
+        test -e "$castor/scripts/evals/ran"
+    assert_true "the baseline directory exists" test -d "$baseline_dir"
+    assert_true "no .baseline.* tmp file is left behind" \
+        test -z "$(find "$baseline_dir" -maxdepth 1 -name '.baseline.*')"
+    assert_true "no baseline file is written" test ! -e "$baseline_dir/baseline-test.md"
+    assert_stderr_contains "stderr names the work dir for the manual rerun" wb_fail "$work"
+}
+
+# refuse_existing_baseline: an existing file dies naming it, a missing one passes.
+# Why: a smoke run must not clobber the committed baseline. The missing-file
+# case stops an always-die implementation from passing.
+test_refuse_existing_baseline_existing_file_dies() {
+    local root baseline
+    root="$(new_root rb_exists)"
+    baseline="$root/baseline.md"
+    printf 'committed\n' >"$baseline"
+
+    run_in_sourced rb_exists 'BASELINE="$2"; refuse_existing_baseline' "$baseline"
+    assert_exit "an existing baseline file exits 1" rb_exists 1
+    assert_stderr_contains "stderr names the existing baseline path" rb_exists "$baseline"
+    assert_true "the existing baseline is left untouched" \
+        test "$(cat "$baseline")" = committed
+
+    run_in_sourced rb_work 'BASELINE="$2"; refuse_existing_baseline "$3"' "$baseline" "$root/work"
+    assert_stderr_contains "with a work dir, stderr names the manual summarize command" \
+        rb_work "scripts/evals/summarize-baseline $root/work"
+
+    run_in_sourced rb_missing 'BASELINE="$2"; refuse_existing_baseline' "$root/missing.md"
+    assert_exit "a missing baseline file exits 0" rb_missing 0
+}
+
+# make_evals_dir <dir> [env-file-line]: an evals dir, with a .env holding the
+# line when one is given.
+make_evals_dir() {
+    mkdir -p "$1"
+    if [[ $# -ge 2 ]]; then
+        printf '%s\n' "$2" >"$1/.env"
+    fi
+}
+
+# make_fake_bin <dir>: instant-exit stand-ins for the preflight tools (bun,
+# gauntlet, tmux, claude). jq stays the real one.
+make_fake_bin() {
+    local name
+
+    mkdir -p "$1"
+    for name in bun gauntlet tmux claude; do
+        printf '#!/bin/sh\nexit 0\n' >"$1/$name"
+        chmod +x "$1/$name"
+    done
+}
+
+# run_oauth <name> <evals_dir> [env_token]: runs oauth_token_configured with the
+# host's CLAUDE_CODE_OAUTH_TOKEN removed, so only the given inputs count.
+run_oauth() {
+    run_in_sourced "$1" \
+        'unset CLAUDE_CODE_OAUTH_TOKEN; EVALS_DIR="$2"; if [ -n "${3:-}" ]; then export CLAUDE_CODE_OAUTH_TOKEN="$3"; fi; oauth_token_configured' \
+        "$2" "${3:-}"
+}
+
+# run_preflight <name> <evals_dir> <fake_bin_dir>: runs preflight with the fake
+# tools first on PATH and no token in the environment.
+run_preflight() {
+    run_in_sourced "$1" \
+        'unset CLAUDE_CODE_OAUTH_TOKEN; EVALS_DIR="$2"; PATH="$3:$PATH"; preflight' \
+        "$2" "$3"
+}
+
+# oauth_token_configured: a placeholder token fails. Why: on 2026-11-08
+# evals/.env held a 7-character placeholder that would have failed only after
+# staging, inside every paid run. The function result is checked directly, and
+# preflight is run to check the message names the sk-ant-oat prefix (the die
+# lives in preflight, not in the function) without printing the token.
+test_oauth_token_configured_placeholder_fails() {
+    local root bad good fakebin
+    root="$(new_root oauth_placeholder)"
+    bad="$root/bad"
+    good="$root/good"
+    fakebin="$root/fakebin"
+    make_evals_dir "$bad" 'CLAUDE_CODE_OAUTH_TOKEN=xxxxxxx'
+    make_evals_dir "$good" 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-x'
+    make_fake_bin "$fakebin"
+
+    run_oauth oauth_placeholder "$bad"
+    assert_exit "a placeholder token in .env is rejected (exit 1)" oauth_placeholder 1
+
+    run_preflight pf_placeholder "$bad" "$fakebin"
+    assert_exit "preflight with a placeholder token exits 1" pf_placeholder 1
+    assert_stderr_contains "the preflight message names the sk-ant-oat prefix" \
+        pf_placeholder "sk-ant-oat"
+    assert_stderr_not_contains "the preflight message does not print the token" \
+        pf_placeholder "xxxxxxx"
+
+    # Control: the same fake tools pass preflight with a real-looking token, so
+    # the failure above comes from the token and not from a missing tool.
+    run_preflight pf_good "$good" "$fakebin"
+    assert_exit "control: preflight with an sk-ant-oat token in .env exits 0" pf_good 0
+}
+
+# oauth_token_configured: a token set only in evals/.env passes. Why: bun loads
+# that file for the harness, so a token there is a configured token. The quoted
+# form is covered because the sed strips the opening quote.
+test_oauth_token_configured_env_file_token_passes() {
+    local root plain quoted
+    root="$(new_root oauth_file)"
+    plain="$root/plain"
+    quoted="$root/quoted"
+    make_evals_dir "$plain" 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-x'
+    make_evals_dir "$quoted" 'CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-x"'
+
+    run_oauth oauth_file "$plain"
+    assert_exit "an sk-ant-oat token only in .env passes (exit 0)" oauth_file 0
+
+    run_oauth oauth_file_quoted "$quoted"
+    assert_exit "a double-quoted sk-ant-oat token in .env passes (exit 0)" oauth_file_quoted 0
+}
+
+# oauth_token_configured: an exported value wins over .env. Why: bun does not
+# override an exported variable with the .env value, so the exported one is
+# what the harness uses. The reverse case (bad env, good file) proves "wins"
+# rather than "either passes".
+test_oauth_token_configured_env_overrides_file() {
+    local root placeholder good
+    root="$(new_root oauth_override)"
+    placeholder="$root/placeholder"
+    good="$root/good"
+    make_evals_dir "$placeholder" 'CLAUDE_CODE_OAUTH_TOKEN=xxxxxxx'
+    make_evals_dir "$good" 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-file'
+
+    run_oauth oauth_env_good "$placeholder" "sk-ant-oat01-env"
+    assert_exit "an exported sk-ant-oat token passes over a placeholder .env" oauth_env_good 0
+
+    run_oauth oauth_env_bad "$good" "xxxxxxx"
+    assert_exit "an exported placeholder fails even when .env holds a good token" oauth_env_bad 1
+}
+
+# claude_responds: a claude that hangs on --version fails within the bound. Why:
+# on 2026-11-08 a Homebrew claude hung at exec and made a run indeterminate
+# after 4.5 minutes of paid grader time. The function waits up to 10s, so the
+# harness alarm is raised to 40s for this case only: exit 1 means it gave up on
+# its own, 142 means the alarm had to kill it. Why 40s: a 15s alarm around the
+# 10s real wait left a 1.5x margin, which flaked under load. The fake claude
+# execs sleep so the function's kill reaches the sleeper and nothing outlives
+# the test.
+test_claude_responds_hung_claude_fails() {
+    local root hung ok saved
+    root="$(new_root claude_hung)"
+    hung="$root/hung"
+    ok="$root/ok"
+    mkdir -p "$hung" "$ok"
+    printf '#!/bin/sh\nexec sleep 30\n' >"$hung/claude"
+    printf '#!/bin/sh\nexit 0\n' >"$ok/claude"
+    chmod +x "$hung/claude" "$ok/claude"
+
+    # Control: a claude that answers passes, so "always fail" cannot satisfy this.
+    run_in_sourced claude_ok 'PATH="$2:$PATH"; claude_responds' "$ok"
+    assert_exit "a claude that answers --version passes (exit 0)" claude_ok 0
+
+    saved="$TIMEOUT_SECONDS"
+    TIMEOUT_SECONDS=40
+    run_in_sourced claude_hung 'PATH="$2:$PATH"; claude_responds' "$hung"
+    TIMEOUT_SECONDS="$saved"
+    assert_exit "a claude that hangs on --version fails with exit 1 before the 40s alarm" claude_hung 1
+}
+
+# assert_stdout_lacks_line <description> <name> <line>
+assert_stdout_lacks_line() {
+    local description="$1"
+    local name="$2"
+    local line="$3"
+
+    if grep -Fqx -- "$line" "$OUT_DIR/$name.out"; then
+        fail "$description"
+        echo "    expected stdout NOT to have the line: $line"
+        sed 's/^/      stdout: /' "$OUT_DIR/$name.out"
+    else
+        pass "$description"
+    fi
+}
+
+# make_marker_bun <dir> <marker>: a fake bun that records it ran by creating
+# <marker>, then exits 0. Why: the real bun starts a paid quorum run.
+make_marker_bun() {
+    mkdir -p "$1"
+    printf '#!/bin/sh\n: > "%s"\n' "$2" >"$1/bun"
+    chmod +x "$1/bun"
+}
+
+# Snippet for run_trial_case: stubs the host probes write_host_stats reads, so
+# the real function runs against fixed numbers on any OS. uname is stubbed to
+# Darwin so run_trial takes the host-stats branch everywhere. The instruction
+# file walk is stubbed out so a CLAUDE.md on the host cannot make run_trial die
+# for an unrelated reason (it has its own tests above).
+# shellcheck disable=SC2016 # expanded by the sourced shell, not here
+RUN_TRIAL_STUBS='
+uname() { echo Darwin; }
+pagesize() { echo 16384; }
+vm_stat() { printf "Pages free:  100.\nPages inactive:  200.\nPages speculative:  50.\n"; }
+sysctl() {
+  case "$2" in
+    vm.swapusage) echo "total = 10240.00M  used = 9094.06M  free = 1146.00M  (encrypted)" ;;
+    vm.loadavg) echo "{ 1.50 1.20 1.00 }" ;;
+    hw.memsize) echo 17179869184 ;;
+    kern.maxproc) echo 8000 ;;
+    *) return 1 ;;
+  esac
+}
+ps() { printf "1\n2\n3\n"; }
+df() { printf "Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 1000 400 600 40%% /\n"; }
+refuse_instruction_files() { :; }
+'
+
+# run_trial_case <name> <work> <fakebin> [extra snippet]: mirrors main's call
+# site. errexit is on and run_trial sits on the left of ||, which is the
+# context where bash ignores set -e inside the function. Stdout carries DIED
+# when run_trial returned non-zero.
+run_trial_case() {
+    run_in_sourced "$1" \
+        "$RUN_TRIAL_STUBS"'WORK="$2"; EVALS_DIR="$2"; SCENARIOS=""; TRIALS=1; PATH="$3:$PATH"; eval "$4"; set -e; run_trial 1 || echo DIED' \
+        "$2" "$3" "${4:-:}"
+}
+
+# run_trial: a failing host-stats step must stop the trial before bun starts.
+# Why: main calls `run_trial "$t" || die ...`, and bash ignores set -e inside a
+# function on the left of ||, so a failing write_host_stats used to fall through
+# and start the paid bun trial. Driving main would touch /Users/Shared; run_trial
+# alone does not.
+test_run_trial_host_stats_failure_does_not_start_bun() {
+    local root work fakebin marker
+
+    # Case 1: write_host_stats is stubbed to fail.
+    root="$(new_root rt_stub_fail)"
+    work="$root/work"
+    fakebin="$root/bin"
+    marker="$root/bun-ran"
+    mkdir -p "$work"
+    make_marker_bun "$fakebin" "$marker"
+    run_trial_case rt_stub_fail "$work" "$fakebin" 'write_host_stats() { return 1; }'
+    assert_stdout_has_line "a failing write_host_stats makes run_trial return non-zero" rt_stub_fail DIED
+    assert_true "bun does not start after a failing write_host_stats" test ! -e "$marker"
+
+    # Case 2: the real write_host_stats, whose final jq write fails because the
+    # output path is a directory.
+    root="$(new_root rt_write_fail)"
+    work="$root/work"
+    fakebin="$root/bin"
+    marker="$root/bun-ran"
+    mkdir -p "$work/host-stats-1.json"
+    make_marker_bun "$fakebin" "$marker"
+    run_trial_case rt_write_fail "$work" "$fakebin"
+    assert_stdout_has_line "a failing jq write makes run_trial return non-zero" rt_write_fail DIED
+    assert_true "bun does not start after a failing host-stats jq write" test ! -e "$marker"
+
+    # Control: nothing fails, so the fake bun runs and run_trial returns 0. This
+    # also proves the marker harness works and that case 2 fails because of the
+    # directory, not the probe stubs.
+    root="$(new_root rt_ok)"
+    work="$root/work"
+    fakebin="$root/bin"
+    marker="$root/bun-ran"
+    mkdir -p "$work"
+    make_marker_bun "$fakebin" "$marker"
+    run_trial_case rt_ok "$work" "$fakebin"
+    assert_exit "control: run_trial with every step succeeding exits 0" rt_ok 0
+    assert_stdout_lacks_line "control: run_trial does not return non-zero" rt_ok DIED
+    assert_true "control: bun starts when every step succeeds" test -e "$marker"
+    assert_true "control: the host-stats fixture was written" test -s "$work/host-stats-1.json"
+}
+
+# run_need_number <name> <metric> <value> [decimal]
+run_need_number() {
+    run_in_sourced "$1" 'need_number "$2" "$3" "${4:-}"' "$2" "$3" "${4:-}"
+}
+
+# need_number: integers pass, decimals pass only with the decimal flag, empty
+# and text die naming the metric. Why: jq --argjson "" exits 2, which reads as
+# a usage error and leaves an empty host-stats fixture behind.
+test_need_number_integer_decimal_empty_text() {
+    run_need_number nn_int pid_max 5
+    assert_exit "integer 5 is accepted" nn_int 0
+
+    run_need_number nn_dec load1 1.5 decimal
+    assert_exit "1.5 is accepted with the decimal flag" nn_dec 0
+
+    run_need_number nn_dec_plain page_size 1.5
+    assert_exit "1.5 without the decimal flag dies" nn_dec_plain 1
+    assert_stderr_contains "the die names the metric" nn_dec_plain "page_size"
+
+    run_need_number nn_empty mem_total_bytes ''
+    assert_exit "an empty value dies" nn_empty 1
+    assert_stderr_contains "the die names the metric for an empty value" nn_empty "mem_total_bytes"
+
+    run_need_number nn_text process_count x
+    assert_exit "a text value dies" nn_text 1
+    assert_stderr_contains "the die names the metric for a text value" nn_text "process_count"
+}
+
 echo "run-baseline guard tests"
 
 test_ancestor_instruction_files_empty_tree_prints_nothing
@@ -611,6 +1088,18 @@ test_run_baseline_bad_flag_exits_2_before_any_work
 test_source_run_baseline_prints_nothing_and_creates_no_eval_runs_dir
 test_snapshot_castor_dirty_agents_file_marks_dirty
 test_snapshot_castor_dirty_shared_file_marks_dirty
+test_check_drift_head_moved_marks_dirty_and_warns
+test_check_drift_clean_to_dirty_warns
+test_check_drift_dirty_at_start_and_end_no_warning
+test_check_drift_warning_names_shared
+test_write_baseline_summarize_failure_leaves_no_tmp
+test_refuse_existing_baseline_existing_file_dies
+test_oauth_token_configured_placeholder_fails
+test_oauth_token_configured_env_file_token_passes
+test_oauth_token_configured_env_overrides_file
+test_claude_responds_hung_claude_fails
+test_run_trial_host_stats_failure_does_not_start_bun
+test_need_number_integer_decimal_empty_text
 
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "STATUS: FAILED ($FAILURES failure(s))"

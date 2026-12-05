@@ -3,7 +3,9 @@
 # using the manifest's worktree block. Safe to re-run.
 #
 # Usage: setup [worktree-path]   (defaults to the current worktree)
-# Exit 1 names the failing install command; exit 2 is usage or a bad path.
+# Exit 1: the main checkout, or a failed install command. Exit 2: usage, a bad
+# path, or not inside a git repository (the message adds git's own first error
+# line when it printed one), or a malformed manifest (castor-config exits 2).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -21,13 +23,22 @@ else
 fi
 cd "$WT"
 
-# `cd ""` succeeds in bash, so an empty rev-parse would silently resolve MAIN to
-# the parent of $PWD and defeat the guards below.
-COMMON="$(git rev-parse --path-format=absolute --git-common-dir)"
-[[ -n "$COMMON" ]] || {
-  echo "setup: not inside a git repository" >&2
+# Outside a repo rev-parse exits 128; map it to 2 so the exit codes stay
+# usage-or-path versus main-checkout. rev-parse never exits 0 with empty output
+# here, so this one guard covers the `cd ""` case (which succeeds in bash and
+# would resolve MAIN to the parent of $PWD).
+# Git's first stderr line rides along in the message. Why: discarding stderr made
+# every rev-parse failure (dubious ownership, corrupt .git, bad GIT_DIR) read as
+# "not inside a git repository", hiding the real cause. Stderr goes to a temp
+# file because $(...) can only return one stream and rev-parse must run once.
+GIT_ERR_FILE="$(mktemp)"
+COMMON="$(git rev-parse --path-format=absolute --git-common-dir 2>"$GIT_ERR_FILE")" || {
+  GIT_SAID="$(head -n 1 "$GIT_ERR_FILE")"
+  rm -f "$GIT_ERR_FILE"
+  echo "setup: not inside a git repository${GIT_SAID:+ (git said: $GIT_SAID)}" >&2
   exit 2
 }
+rm -f "$GIT_ERR_FILE"
 MAIN="$(cd "$(dirname "$COMMON")" && pwd -P)"
 
 if [[ "$WT" == "$MAIN" ]]; then

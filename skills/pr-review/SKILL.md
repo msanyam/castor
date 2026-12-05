@@ -27,27 +27,42 @@ The human runs this skill, and running it is the consent to post. Why: it posts 
 
 ## Filter
 
-Write the Findings array to a `mktemp` file, then filter it with `jq` into a second `mktemp` file. Keep a finding only if:
+Write the Findings array to a `mktemp` file and filter it with `jq`. Keep a finding only if:
 
 - its `rule` matches the contract's rule-id regex;
 - its `line` is an integer of at least 1;
 - `file`, `section`, `found`, `why` and `fix` are non-empty strings, as in `docs/contract.md` §Finding.
 
-A present `end_line` that is not an integer of at least `line` is removed, and the finding stays. Why: a rule outside the regex is dropped before posting (contract), a bad `line` is rejected by the API as a 422, and one bad `end_line` must not cost the whole review its inline placement.
+A present `end_line` that is not an integer of at least `line` is removed, and the finding stays. A present `contributors` that is not an array of at least 2 distinct strings, each `<agent>:<rule>`, goes the same way. Split each entry on the first `:`: the agent must match `^[a-z][a-z0-9-]*$` and the rest must match the same rule regex as `rule`. No entry may contain `,`, `<`, `>` or a newline. Why: a rule outside the regex is dropped before posting (contract), a bad `line` is a 422, one bad `end_line` must not cost the review its inline placement, and a malformed marker can't be parsed by the improver, so its feedback is lost silently. A comma splits a pair, `>` can close the comment (`-->`), a newline breaks the `[^ ]+` parse, and repeats count twice. jq's `$` matches before a final newline.
 
-```bash
-jq -c --arg re '^(lld\.[a-z0-9-]+|guideline:[^#[:space:]]+#[a-z0-9-]+|new:[a-z0-9-]+|[a-z][a-z0-9-]*(:[A-Za-z0-9]+)?)$' '[.[] | select((.rule | type == "string" and test($re)) and (.line | type == "number" and . == floor and . >= 1) and ([.file,.section,.found,.why,.fix] | all(type == "string" and length > 0))) | .line as $l | if has("end_line") and ((.end_line | type == "number" and . == floor and . >= $l) | not) then del(.end_line) else . end]' <findings file> > <kept file>
-jq 'length' <findings file>   # compare with the kept file's length; report the difference
+Save this to a `mktemp` file; it prints one object: `kept`, `dropped`, `lost_contributors` and `lost_end_line` (counts of keys lost).
+
+```jq
+def n($k): map(select(has($k)))|length;
+def good_contrib:
+  type == "array" and length >= 2 and (unique | length) == length and all(.[]; type == "string" and (test("[,<>\n]") | not) and test("^[^:]*:") and (sub(":.*$"; "") | test("^[a-z][a-z0-9-]*$")) and (sub("^[^:]*:"; "") | test($re)));
+def clean:
+  .line as $l | if has("end_line") and (.end_line | type == "number" and . == floor and . >= $l | not) then del(.end_line) else . end | if has("contributors") and (.contributors | good_contrib | not) then del(.contributors) else . end;
+length as $total
+| [.[] | select((.rule | type == "string" and test($re)) and (.line | type == "number" and . == floor and . >= 1) and ([.file,.section,.found,.why,.fix] | all(type == "string" and length > 0)))] as $valid
+| ($valid | map(clean)) as $kept
+| {kept: $kept, dropped: ($total - ($valid | length)),
+ lost_contributors: (($valid|n("contributors"))-($kept|n("contributors"))),
+ lost_end_line: (($valid|n("end_line"))-($kept|n("end_line")))}
 ```
 
-Report how many findings the filter dropped. Why: the improver aggregates by rule id, so a dropped finding cannot be counted (contract).
+Run: `jq -c --arg re '^(lld\.[a-z0-9-]+|guideline:[^#[:space:]]+#[a-z0-9-]+|new:[a-z0-9-]+|[a-z][a-z0-9-]*(:[A-Za-z0-9]+)?)$' -f <program file> <findings file> > <result file>`
+
+1. Require exit status 0 and a numeric `jq -e '.kept | length' <result file>`. Otherwise stop, report jq's stderr, and post nothing. Why: a non-object element aborts jq with exit 5 and leaves the result file empty, so `comments:[]` would post with no word.
+2. Report `.dropped`. Why: the improver aggregates by rule id, so a dropped finding cannot be counted (contract).
+3. When N=`.lost_contributors` or M=`.lost_end_line` is non-zero, report next to it: `N findings lost contributors (marker falls back to agent:rule); M lost end_line`. Why: a stripped `contributors` loses the other reviewers' thumbs-down attribution, yet "0 dropped" looks clean.
 
 Never post `## Pre-existing`. Print it in the conversation after the post step, whether or not the post worked. Why: problems the diff did not cause are shown but are never posted (spec §4.6).
 
 ## Build the payload
 
 1. Run `PAYLOAD=$(mktemp /tmp/pr-review-<n>.XXXXXX) && echo "$PAYLOAD"`. Why: a fixed name in shared `/tmp` is guessable and race-able by another process.
-2. Save the reviewer's `## Body` to a `mktemp` file, then build the payload with `jq -n` into `$PAYLOAD`. Pass the body with `--rawfile` and the kept findings with `--slurpfile`, so jq does all the escaping. Do not write the JSON by hand.
+2. Save the reviewer's `## Body` to a `mktemp` file, then build the payload with `jq -n` into `$PAYLOAD`. Pass the body with `--rawfile` and the result file's `.kept` findings with `--slurpfile`, so jq does all the escaping. Do not write the JSON by hand.
 
    ```json
    {
@@ -71,7 +86,7 @@ Never post `## Pre-existing`. Print it in the conversation after the post step, 
    - `line` and `start_line` are JSON numbers, never quoted.
    - Add `start_line` and `start_side` only when `end_line` exists and is greater than `line`. Omit them otherwise, including when `end_line` equals `line`. Why: the API rejects a `start_line` equal to the comment `line`, and one rejected comment fails the whole review.
    - The finding block is `**[<severity>] <section>**`, then bullets `Rule:`, `Found:`, `Why:` and `Fix:` from the finding.
-3. Every inline comment ends, after one blank line, with the frozen tail. Findings on the same file and line range become one comment, and its marker lists every `<agent>:<rule>` pair of those findings, comma-separated with no spaces.
+3. Every inline comment ends, after one blank line, with the frozen tail. Findings on the same file and line range become one comment, and its marker lists every `<agent>:<rule>` pair of those findings, comma-separated with no spaces. The marker is built as `<!-- agents:<join(",", contributors // [agent+":"+rule])> -->`: the finding's `contributors` when present, otherwise its own `agent:rule`. For a comment of several findings, concatenate their lists and drop repeats. Why: overlapping pairs would be counted twice by the improver.
 
    ```
    <sub>Wrong here? 👎 or reply with one line on why; reasons tune the rubric.</sub>
@@ -97,7 +112,7 @@ Never post `## Pre-existing`. Print it in the conversation after the post step, 
 4. On failure, print the error, the saved body path and the retry command, and keep the payload file. Do not post by another route.
 5. On a `422` naming a path and line from the payload, GitHub rejected the whole review for one bad anchor. Move those findings into the body, remove them from `comments`, rebuild the payload and retry, at most twice. If it still fails, post once with `"comments": []` and every finding in the body, and say inline placement failed. Why: a cited line off the diff hunk rejects the entire review (source posting skill).
 6. On a `401`, `403` or network error, do not retry. Report as in step 4.
-7. A finding moved into the body keeps a hidden `<!-- agents:<agent>:<rule> -->` line right after its block. Why: otherwise its feedback is lost and the rule's posted count shrinks.
+7. A finding moved into the body keeps a hidden `<!-- agents:<join(",", contributors // [agent+":"+rule])> -->` line right after its block, built as in "Build the payload" step 3. Why: otherwise its feedback is lost and the rule's posted count shrinks, and a merged finding would be attributed to one agent only.
 
 ## Never
 

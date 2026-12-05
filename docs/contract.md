@@ -28,11 +28,12 @@ Every reviewer returns each finding as one JSON object. The objects go in one ar
 | `file` | string | Path relative to the repo root. |
 | `line` | integer | First line of the finding. |
 | `end_line` | integer | Optional. Last line, when the finding spans lines. |
-| `section` | string | The part of the doc or diff the finding sits in. |
+| `section` | string | The part of the doc or diff the finding sits in. In a diff review, `section` is `Diff` unless the reviewer names a narrower part. Why: pr-review drops a finding with an empty `section`, so a diff-mode finding without one vanishes. |
 | `rule` | string | A rule id (below). |
 | `found` | string | What the code or doc says. |
 | `why` | string | The concrete cost in this change. |
 | `fix` | string | The change that removes the cost. |
+| `contributors` | array of strings | Optional. Present only on a record merged from 2 or more reviewers, with at least 2 entries. Each entry is `<agent>:<rule>`: split on the first `:`, the agent part matches `^[a-z][a-z0-9-]*$` and the rest matches the rule id regex (§Rule id). The entries are distinct, and no entry contains `,`, `<`, `>` or a newline. Why: the marker must list every rule that raised the comment (§Tail); one rule regex for `rule` and `contributors` keeps them from drifting. The marker is a comma-joined list inside an HTML comment, so a comma splits one pair in two, `>` can close the comment early (`-->`), and a newline breaks the `[^ ]+` marker parse the improver uses. Repeated pairs would be counted twice by the improver. |
 
 All string fields are non-empty.
 
@@ -76,11 +77,11 @@ Every posted inline comment ends with these two lines, in this order, as its las
 <!-- agents:<agent>:<rule>[,<agent>:<rule>…] -->
 ```
 
-- The `<sub>` line is fixed text. The marker lists one `<agent>:<rule>` pair per reviewer that raised the finding, comma-separated with no spaces, and each `<rule>` matches the rule id regex. Why: a thumbs-down or reply on a merged comment has to count against each rule that raised it, so the improver can tune the rubric from them (design spec section 7). A lone thumbs-down is recorded as evidence only; a maintainer's reply decides a rejection (`skills/improve-agents/references/metrics.md`).
+- The `<sub>` line is fixed text. The marker lists one `<agent>:<rule>` pair per reviewer that raised the finding, comma-separated with no spaces, and each `<rule>` matches the rule id regex. Why: a thumbs-down or reply on a merged comment has to count against each rule that raised it, so the improver can tune the rubric from them (design spec section 7). A thumbs-down with no maintainer reply is ignored. With one, it goes to the classifier as extra evidence (`skills/improve-agents/references/metrics.md`).
 
 ## Ledger
 
-One JSON object per line in the file named by `castor-config get ledger`. Writers append and never rewrite. Why: repos without a ledger keep none (spec section 4.8).
+One JSON object per line in the file named by `castor-config get ledger`. Writers append and never rewrite. Why: several worktrees write one file, and a rewrite drops a concurrent writer's line. A repo with no `ledger` key keeps none.
 
 Every line has `ts` (matching `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$`), `branch` and `event`. Valid means:
 
@@ -88,7 +89,7 @@ Every line has `ts` (matching `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-
 - `fix_sent` has `agent`, `task`, `rule`, `source` and `file`;
 - `gate` has `gate` in `spec|slice1|rule-map`, `item`, and `decision` in `accept|reject|change`;
 - `commit` has `oid`, 40 lowercase hex characters, matching `^[0-9a-f]{40}$`;
-- `why` is optional. It is omitted when there is none and never written empty.
+- `why` is optional. Omit it when there is none. Writing it empty by any means other than the script's `--arg why ''` drop is a contract violation.
 
 Examples, one per event:
 
@@ -103,12 +104,16 @@ Examples, one per event:
 
 Path resolution: a relative ledger path resolves against the repo root, which is the parent of the absolute git common dir, so every worktree writes the same file. An absolute path is used as is. Why: a line written in a removed worktree is lost (spec D6).
 
-Quoting: every free-text value goes through `jq --arg`, as a single-quoted shell word with each `'` written as `'\''`. A JSON array for `--argjson` is such a word too. Why: an unescaped `'` or `$` in a why or a deviation breaks the line or runs code.
+Quoting: pass every free-text value as its own argv word to `shared/ledger-append`, as a single-quoted shell word with each `'` written as `'\''`. A JSON array for `--argjson` is such a word too. Never interpolate a value into a shell string or into JSON. Why: an unescaped `'` or `$` in a why or a deviation breaks the line or runs code, and the script hands each word to `jq --arg` verbatim.
 
-Skip the write when `git branch --show-current` is empty (detached HEAD), because `branch` must be non-empty. The idiom is `if … fi`, not `[ … ] && { … }`, so it exits 0 when no ledger is set.
+Detached HEAD: the script skips the write, exits 0 and writes nothing when `git branch --show-current` is empty, because `branch` must be non-empty, and prints `ledger-append: skipped: detached HEAD, <event> NOT recorded` on stderr. It also exits 0 when no ledger is set, printing `ledger-append: skipped (no ledger configured)` on stdout. Why: a skipped write must not fail the caller, which would otherwise abort a commit or a slice over a missing ledger.
 
-Append idiom, with the event fields varying per writer:
+Append with `shared/ledger-append`; it owns the path resolution above, the skip rules, `ts` and `branch`, and the quoting. Why: one script owns the ledger path, branch skip and quoting, instead of four pasted copies that drift.
 
 ```bash
-l=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger); b=$(git branch --show-current); if [ -n "$l" ] && [ -n "$b" ]; then case $l in /*) ;; *) l="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/$l";; esac; mkdir -p "$(dirname "$l")"; jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg b "$b" '{ts:$ts,branch:$b,event:"<event>", …}' >> "$l"; fi
+"${CLAUDE_PLUGIN_ROOT}/shared/ledger-append" [-C <dir>] <event> [--arg <key> <value>]... [--argjson <key> <json>]...
 ```
+
+Contract: `-C` defaults to `.` and names the repo to write for. Exit 0 covers both a write and a skip. A write prints `ledger-append: wrote <event> to <path>` on stdout; a skip with no `ledger` key prints `ledger-append: skipped (no ledger configured)` on stdout, and a skip on a detached HEAD prints `ledger-append: skipped: detached HEAD, <event> NOT recorded` on stderr. Exit 1 is a cd, git, castor-config, jq, date, lock or write failure, with the cause on stderr. No line is written when jq fails; a write failure such as a full disk can still leave an unterminated line, and it exits 1. Exit 2 is usage, with the cause on stderr: a bad key (keys match `^[a-z_]+$`), a reserved key (`ts`, `branch`, `event`), a duplicate key, an unknown argument, a missing value or an empty `-C`. The script drops `--arg why ''`, so callers can pass `why` unconditionally; it drops only that form, not `--argjson why '""'`. Why: an empty `why` is a contract violation (above), and the script enforces only the `--arg` form.
+
+Lock: the append is serialized with a `<ledger>.lock` directory. Why: lines over about 1 KB interleave across concurrent writers otherwise.

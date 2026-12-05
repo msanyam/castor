@@ -2,31 +2,47 @@
 # Create a worktree directly under <main>/.worktrees/, never nested.
 #
 # Usage: create <branch> [base-ref] [--no-setup]
-#   base-ref defaults to origin/<base_branch> from the manifest, else the branch
-#   origin/HEAD points at. The last stdout line is the absolute worktree path.
-# Exit 2: usage or a bad branch. Exit 1: git error, or .worktrees not ignored.
+#        create <name> <ref> --detach [--no-setup]
+#   base-ref defaults to shared/base-branch (manifest base_branch, else the
+#   branch origin/HEAD points at). --detach checks <ref> out with no branch; the
+#   ref is required, non-empty, and is not fetched (the caller already has it).
+#   The last stdout line is the absolute worktree path.
+# Exit 2: usage, a bad name, or a base-ref starting with '-'. Exit 1: git error,
+# .worktrees not ignored, the path exists, no base, or setup failed (the path is
+# still printed last).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CONFIG="$(cd "$HERE/../../.." && pwd)/shared/castor-config"
+SHARED="$(cd "$HERE/../../.." && pwd)/shared"
 
 usage() {
-  echo "usage: create <branch> [base-ref] [--no-setup]" >&2
+  echo "usage: create <branch> [base-ref] [--no-setup] | create <name> <ref> --detach [--no-setup]" >&2
   exit 2
 }
 
 RUN_SETUP=1
+DETACH=0
 POS=()
 for a in "$@"; do
-  if [[ "$a" == "--no-setup" ]]; then
-    RUN_SETUP=0
-  else
-    POS+=("$a")
-  fi
+  case "$a" in
+  --no-setup) RUN_SETUP=0 ;;
+  --detach) DETACH=1 ;;
+  *) POS+=("$a") ;;
+  esac
 done
 [[ ${#POS[@]} -ge 1 && ${#POS[@]} -le 2 ]] || usage
 BRANCH="${POS[0]}"
 BASE="${POS[1]:-}"
+# A detached worktree has no branch to default a base for, so a non-empty ref is
+# required. Why: an empty one would reach git and exit 1 instead of the usage exit 2.
+[[ $DETACH -eq 0 || -n "$BASE" ]] || usage
+# A ref is a git argument: reject a leading '-' so it cannot be read as an option.
+# Why: `create feat/q --orphan --no-setup` would otherwise create an orphan branch,
+# and --detach is for PR review, where refs are less trusted.
+if [[ "$BASE" == -* ]]; then
+  echo "create: bad base ref '$BASE'" >&2
+  exit 2
+fi
 
 # The name becomes a path and a git argument, so reject anything that could
 # escape .worktrees/ or be read as an option.
@@ -61,24 +77,19 @@ if [[ -e "$WT" ]]; then
 fi
 
 resolve_base() {
-  local base_branch
   git fetch --quiet origin || exit 1
-  # A config failure exits 1 here: exit 2 is reserved for usage or a bad branch.
-  base_branch="$(cd "$MAIN" && "$CONFIG" get base_branch)" || {
-    echo "create: could not read base_branch from the manifest" >&2
+  # base-branch names both sources on stderr when it fails; its "pass a base
+  # explicitly" means nothing to a script that takes no arguments, so add the
+  # usable form. Why: otherwise the user has no way to act on the message.
+  BASE="origin/$("$SHARED/base-branch")" || {
+    echo "create: could not resolve a base branch; pass one: create <branch> <base-ref>" >&2
     exit 1
   }
-  if [[ -n "$base_branch" ]]; then
-    BASE="origin/$base_branch"
-  else
-    BASE="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD)" || {
-      echo "create: no base_branch in the manifest and origin/HEAD is unset; pass a base-ref" >&2
-      exit 1
-    }
-  fi
 }
 
-if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
+if [[ $DETACH -eq 1 ]]; then
+  git worktree add --detach "$WT" "$BASE" >&2 || exit 1
+elif git show-ref --verify --quiet "refs/heads/$BRANCH"; then
   echo "Branch '$BRANCH' already exists, checking it out (base ref ignored)." >&2
   git worktree add "$WT" "$BRANCH" >&2 || exit 1
 else
@@ -87,7 +98,13 @@ else
 fi
 
 if [[ $RUN_SETUP -eq 1 ]]; then
-  "$HERE/setup" "$WT" >&2
+  "$HERE/setup" "$WT" >&2 || {
+    # %q so the rerun survives a paste when a path has a space. Why: the command
+    # is what the human needs from this message.
+    printf 'create: setup failed; worktree left at %s; rerun %q %q after fixing\n' "$WT" "$HERE/setup" "$WT" >&2
+    echo "$WT"
+    exit 1
+  }
 fi
 
 echo "$WT"

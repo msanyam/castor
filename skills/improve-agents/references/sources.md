@@ -9,11 +9,12 @@ RUN="<run>"; mkdir -p "$RUN"
 SINCE="<since>"   # YYYY-MM-DD from the prompt
 [[ "$SINCE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "bad since '$SINCE'"; exit 1; }
 CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-ROOT=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+ROOT=$(git rev-parse --path-format=absolute --git-common-dir) && [ -n "$ROOT" ] || { echo "cannot find the main checkout"; exit 1; }
+ROOT=$(dirname "$ROOT")
 REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
-ENC=$(printf %s "$ROOT" | tr '/.' '-')
-[ -n "$ENC" ] || echo "empty ENC: skipping memories and transcripts"
-LEDGER=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger)
+[ -n "$REPO" ] || { echo "gh repo view gave no repo; check gh auth"; exit 1; }
+ENC=$(printf %s "$ROOT" | sed 's/[^A-Za-z0-9]/-/g')
+LEDGER=$("${CLAUDE_PLUGIN_ROOT}/shared/castor-config" get ledger) || { echo "castor-config get ledger failed; its message is above"; exit 1; }
 case "$LEDGER" in ""|/*) ;; *) LEDGER="$ROOT/$LEDGER" ;; esac
 printf 'RUN=%q\nSINCE=%q\nCFG=%q\nROOT=%q\nREPO=%q\nENC=%q\nLEDGER=%q\nQUERY=%q\nPRS=%q\nROWS=%q\nTR=%q\n' \
   "$RUN" "$SINCE" "$CFG" "$ROOT" "$REPO" "$ENC" "$LEDGER" "$RUN/query.graphql" "$RUN/prs.json" "$RUN/rows.json" "$RUN/tr.jq" > "$RUN/env.sh"
@@ -22,13 +23,14 @@ echo "since=$SINCE cfg=$CFG ledger=${LEDGER:-none}"
 
 - `SINCE` arrives already validated and capped at 30 days by the caller, and the snippet re-checks its shape. Why: a garbage value matches nothing, which looks the same as a quiet fortnight.
 - `ROOT` is the main checkout, not the working directory, and a relative ledger path resolves against it (spec D6). Why: D6 gives the cost: a line written in a removed worktree is lost.
-- `REPO` and `ENC` come from the checkout, never a constant. An empty `ENC` skips the memory and transcript sources and prints that it did. Why: with no project directory name, a path match would read every project on the machine, and another repo's private corrections would become evidence in a PR body.
+- `REPO` and `ENC` come from the checkout, never a constant. An empty `ROOT` or `REPO`, or a failed `castor-config`, stops the run with a message, so `ENC` has no empty-case guard. `ENC` is `ROOT` with every non-alphanumeric character replaced by `-`. Why: a non-empty `ROOT` can't encode to an empty `ENC`, and an unset window or path matches nothing, which looks the same as a quiet fortnight.
 - Memories: `*.md` files under `memory/` in each project directory from the next snippet, newer than `$SINCE`, plus `.claude/agent-memory/` when it exists.
 - A project directory matches only when its name is exactly `$ENC` or `$ENC` followed by `--worktrees-`. Never match `$ENC*`. Why: a prefix match also reads a sibling repo whose path starts with this one.
 
 ```bash
 . "<run>/env.sh"
-[ -n "$ENC" ] && find -L "$CFG/projects" -mindepth 1 -maxdepth 1 -type d \( -name "$ENC" -o -name "$ENC--worktrees-*" \)
+DIRS=$(find -L "$CFG/projects" -mindepth 1 -maxdepth 1 -type d \( -name "$ENC" -o -name "$ENC--worktrees-*" \))
+if [ -n "$DIRS" ]; then printf '%s\n' "$DIRS"; else echo "no Claude project dir for $ENC"; fi
 ```
 - An empty `LEDGER`, or a path where `[ -f "$LEDGER" ]` fails, means the repo keeps none. Print the resolved path, and treat the three ledger metrics as `n/a (no ledger)`. Why: a missing file reads as zero fixes, which would report a perfect first-try pass rate.
 
@@ -192,6 +194,7 @@ Human messages under 1,000 characters in the window, each with the assistant tex
 
 ```bash
 . "<run>/env.sh"
+set -o pipefail
 cat > "$TR" <<'EOF2'
 def text_of: if type == "string" then . else ([.[]? | select(.type == "text") | .text] | join(" ")) end;
 foreach (inputs | select(.isSidechain != true)) as $l ({prev: "", out: null};
@@ -209,20 +212,23 @@ foreach (inputs | select(.isSidechain != true)) as $l ({prev: "", out: null};
   else .out = null end;
   .out | select(. != null))
 EOF2
-[ -n "$ENC" ] && find -L "$CFG/projects" -mindepth 1 -maxdepth 1 -type d \( -name "$ENC" -o -name "$ENC--worktrees-*" \) -print0 \
-  | while IFS= read -r -d '' d; do
-      for f in "$d"/*.jsonl; do
-        [ -f "$f" ] && [ -n "$(find "$f" -newermt "$SINCE")" ] || continue
-        jq -R -c 'fromjson?' "$f" | jq -nc --arg since "${SINCE}T00:00:00Z" -f "$TR" \
-          || echo "transcripts: jq failed on one file, so the list above is partial" >&2
-      done
+DIRS=$(find -L "$CFG/projects" -mindepth 1 -maxdepth 1 -type d \( -name "$ENC" -o -name "$ENC--worktrees-*" \))
+if [ -z "$DIRS" ]; then echo "no Claude project dir for $ENC"; else
+  printf '%s\n' "$DIRS" | while IFS= read -r d; do
+    for f in "$d"/*.jsonl; do
+      [ -f "$f" ] && [ -n "$(find "$f" -newermt "$SINCE")" ] || continue
+      jq -R -c 'fromjson?' "$f" | jq -nc --arg since "${SINCE}T00:00:00Z" -f "$TR" \
+        || echo "transcripts: jq failed on one file, so the list above is partial" >&2
     done
+  done
+fi
 ```
 
 - Transcripts are one JSON object per line. Human turns have `type: "user"` and no `toolUseResult`. A tool result has `toolUseResult`.
 - Output carries the date only, never the session id or path. Why: evidence cites a date, and the session id adds nothing a reader can check.
 - Do not print a transcript line you did not need. Why: the guard on credentials and personal data applies to everything the agent reads, not only what it quotes.
 - Each file is read through `jq -R 'fromjson?'` and the loop skips an empty file list. Why: one malformed line would otherwise abort the whole file, and an empty list would leave `jq` waiting on stdin.
+- The snippet sets `pipefail`, so the `||` after the two-`jq` pipe sees a failure of the first `jq`. Why: without `pipefail` only the last command's status is tested, so an unreadable input never fires the "partial" message.
 
 ## Diagnose reports
 
