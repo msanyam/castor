@@ -71,19 +71,35 @@ preflight() {
   # The harness launches whichever claude PATH resolves to. Why: on 2026-11-08
   # a Homebrew claude that hung at exec made a run indeterminate after 4.5
   # minutes of paid grader time.
-  claude_responds || die "'$(command -v claude) --version' did not answer within 10s; put a working claude first on PATH"
-  oauth_token_configured || die "no CLAUDE_CODE_OAUTH_TOKEN starting with sk-ant-oat in the environment or $EVALS_DIR/.env; run 'claude setup-token' (see AGENTS.md, Evals)"
+  local rc=0
+  claude_responds || rc=$?
+  case "$rc" in
+    0) ;;
+    124) die "'$(command -v claude) --version' did not answer within 10s; put a working claude first on PATH" ;;
+    *) die "'$(command -v claude) --version' exited with status $rc; put a working claude first on PATH" ;;
+  esac
+  oauth_token_configured || die "no usable CLAUDE_CODE_OAUTH_TOKEN; looked in the environment, then $EVALS_DIR/.env.local, then $EVALS_DIR/.env (the first one that defines it wins); it must start with sk-ant-oat and be at least 50 characters; run 'claude setup-token' (see AGENTS.md, Evals)"
 }
 
-# True when a subscription token (prefix sk-ant-oat) is exported or set in
-# evals/.env, which bun loads for the harness (an exported value wins). Never
-# print it. Why: on
-# 2026-11-08 evals/.env held a 7-character placeholder, which would have failed
-# only after staging, inside every run.
+# True when a subscription token is usable: exported, else in evals/.env.local,
+# else in evals/.env (the first file that defines CLAUDE_CODE_OAUTH_TOKEN wins;
+# a file without the key falls through). An opening and a closing quote are
+# stripped. It must start with sk-ant-oat and be at least 50 characters. Never
+# print it. Why: bun loads .env.local over .env, so checking only .env checks
+# the wrong file; a prefix-only check passes a short stub (the 2026-11-08
+# placeholder was 7 characters) that fails inside every paid run; the floor of
+# 50 is a heuristic under half the observed real length (108), so a format
+# change does not block a good token.
 oauth_token_configured() {
-  local token="${CLAUDE_CODE_OAUTH_TOKEN:-}"
-  [ -n "$token" ] || token="$(sed -n "s/^CLAUDE_CODE_OAUTH_TOKEN=[\"']\{0,1\}//p" "$EVALS_DIR/.env" 2> /dev/null | tail -n 1)"
-  [[ "$token" == sk-ant-oat* ]]
+  local token="${CLAUDE_CODE_OAUTH_TOKEN:-}" f
+  if [ -z "$token" ]; then
+    for f in .env.local .env; do
+      grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' "$EVALS_DIR/$f" 2> /dev/null || continue
+      token="$(sed -n "/^CLAUDE_CODE_OAUTH_TOKEN=/{s/^CLAUDE_CODE_OAUTH_TOKEN=[\"']\{0,1\}//;s/[\"']\{0,1\}\$//;p;}" "$EVALS_DIR/$f" | tail -n 1)"
+      break
+    done
+  fi
+  [[ "$token" == sk-ant-oat* ]] && [ "${#token}" -ge 50 ]
 }
 
 claude_responds() {
@@ -97,7 +113,7 @@ claude_responds() {
     sleep 0.5
   done
   kill "$pid" 2> /dev/null
-  return 1
+  return 124
 }
 
 # Print each existing CLAUDE.md, .claude/CLAUDE.md, .claude/rules (a directory)
@@ -320,7 +336,12 @@ main() {
   trap 'exit 130' INT TERM
   local t
   for ((t = 1; t <= TRIALS; t++)); do
-    run_trial "$t" || die "trial $t failed (work dir: $WORK); summarize finished trials with scripts/evals/summarize-baseline $WORK"
+    # Why: the die message sends the human to summarize finished trials by
+    # hand, and that summary must say dirty when castor changed under them.
+    run_trial "$t" || {
+      check_drift
+      die "trial $t failed (work dir: $WORK); summarize finished trials with scripts/evals/summarize-baseline $WORK"
+    }
   done
   check_drift
   write_baseline

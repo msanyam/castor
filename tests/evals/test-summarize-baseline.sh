@@ -190,9 +190,60 @@ warning_line() {
     printf 'summarize-baseline: no pass/fail verdict at %s/trial-%s/%s/verdict.json\n' "$1" "$2" "$3"
 }
 
+# append_warnings_footer <expected file> <path relative to the work dir>...:
+# appends the P1 footer after the **Overall:** line: a blank line,
+# **Warnings:**, then one "- no pass/fail verdict at <path>" line per path, in
+# the order the runs were read. The bullets follow the heading directly (no
+# blank line between): the contract says "**Warnings:**, then - ...", and
+# names a blank line everywhere else it wants one.
+# Why relative paths: the baseline file is committed, so the footer must not
+# carry the local work dir.
+append_warnings_footer() {
+    local file="$1"
+    local path
+    shift
+
+    {
+        printf '\n**Warnings:**\n'
+        for path in "$@"; do
+            printf -- '- no pass/fail verdict at %s\n' "$path"
+        done
+    } >>"$file"
+}
+
+# assert_stdout_has_no_warnings <description> <name>: the footer is absent.
+assert_stdout_has_no_warnings() {
+    local description="$1"
+    local name="$2"
+
+    if grep -q 'Warnings' "$TEST_ROOT/$name.out"; then
+        fail "$description"
+        sed 's/^/      stdout: /' "$TEST_ROOT/$name.out"
+    else
+        pass "$description"
+    fi
+}
+
+# assert_stdout_has_no_local_path <description> <name>: the committed file must
+# not name the machine that produced it.
+assert_stdout_has_no_local_path() {
+    local description="$1"
+    local name="$2"
+
+    if grep -qF "$TEST_ROOT" "$TEST_ROOT/$name.out"; then
+        fail "$description"
+        sed 's/^/      stdout: /' "$TEST_ROOT/$name.out"
+    else
+        pass "$description"
+    fi
+}
+
 echo "summarize-baseline tests"
 
 # --- main case: Task 2 fixture, exact stdout --------------------------------
+# The fixture has one run (trial-2/r2g) with no verdict file, so the footer
+# names it. main.nowarn.expected is the same table without the footer; the
+# no-warning twin below checks it.
 main_work="$TEST_ROOT/main/work"
 build_main_fixture "$main_work"
 cat >"$TEST_ROOT/main.expected" <<'EOF'
@@ -208,6 +259,8 @@ cat >"$TEST_ROOT/main.expected" <<'EOF'
 
 **Overall:** 2/3 determinate runs passed (67%). 3 indeterminate.
 EOF
+cp "$TEST_ROOT/main.expected" "$TEST_ROOT/main.nowarn.expected"
+append_warnings_footer "$TEST_ROOT/main.expected" "trial-2/r2g/verdict.json"
 run_script main "$main_work"
 assert_exit "main fixture exits 0" main 0
 assert_stdout_exact "main fixture stdout matches the frozen markdown exactly" main "$TEST_ROOT/main.expected"
@@ -226,6 +279,17 @@ else
     fail "summarizer prints to stdout and writes nothing into the work dir"
 fi
 
+# No-warning twin of the main case: the same fixture with the one missing file
+# (trial-2/r2g/verdict.json) written as a real "indeterminate" verdict. The
+# table is identical, so only the warning differs, and the footer must vanish.
+main_twin_work="$TEST_ROOT/main-twin/work"
+build_main_fixture "$main_twin_work"
+add_verdict "$main_twin_work" 2 r2g '{"final":"indeterminate"}'
+run_script main-twin "$main_twin_work"
+assert_exit "main twin (r2g verdict present) exits 0" main-twin 0
+assert_stderr_empty "main twin (r2g verdict present): nothing on stderr" main-twin
+assert_stdout_exact "main twin (r2g verdict present): stdout is the table with no footer" main-twin "$TEST_ROOT/main.nowarn.expected"
+
 # --- a: dirty flag and scenarios filter in the header -----------------------
 a_work="$TEST_ROOT/a/work"
 build_main_fixture "$a_work"
@@ -236,6 +300,7 @@ write_expected "$TEST_ROOT/a.expected" \
     "| beta | 0 | 1 | 1 | 0/1 (0%) |" \
     "| gamma | 0 | 0 | 2 | 0/0 (n/a) |" \
     "**Overall:** 2/3 determinate runs passed (67%). 3 indeterminate."
+append_warnings_footer "$TEST_ROOT/a.expected" "trial-2/r2g/verdict.json"
 run_script a "$a_work"
 assert_exit "dirty meta with scenarios exits 0" a 0
 assert_stdout_exact "dirty meta prints (dirty: yes) and the scenarios suffix" a "$TEST_ROOT/a.expected"
@@ -284,6 +349,7 @@ write_expected "$TEST_ROOT/f.expected" \
     "- castor: abcdef1 (dirty: no) · evals: 1234567 · agent: claude · credential: opus5_sub · tier: sentinel · trials: 2" \
     "| alpha | 1 | 0 | 1 | 1/1 (100%) |" \
     "**Overall:** 1/1 determinate runs passed (100%). 1 indeterminate."
+append_warnings_footer "$TEST_ROOT/f.expected" "trial-1/r1a/verdict.json"
 run_script f "$f_work"
 assert_exit "verdict file containing 'not json' exits 0" f 0
 assert_stdout_exact "verdict file containing 'not json' counts as indeterminate" f "$TEST_ROOT/f.expected"
@@ -396,13 +462,39 @@ test_summarize_missing_verdict_warns_with_run_path() {
     write_expected "$TEST_ROOT/missing-verdict.out.expected" "$HEADER_T2" \
         "| alpha | 1 | 0 | 1 | 1/1 (100%) |" \
         "**Overall:** 1/1 determinate runs passed (100%). 1 indeterminate."
+    append_warnings_footer "$TEST_ROOT/missing-verdict.out.expected" "trial-1/r1m/verdict.json"
 
     run_script missing-verdict "$work"
     assert_exit "missing verdict: exits 0" missing-verdict 0
     assert_stderr_exact "missing verdict: stderr is exactly one warning naming trial-1/r1m/verdict.json" \
         missing-verdict "$TEST_ROOT/missing-verdict.err.expected"
-    assert_stdout_exact "missing verdict: the table still prints, run counted indeterminate" \
+    assert_stdout_exact "missing verdict: the table, blank line, Overall, blank line, **Warnings:**, then the relative path" \
         missing-verdict "$TEST_ROOT/missing-verdict.out.expected"
+    assert_stdout_has_no_local_path "missing verdict: the footer names no absolute path" missing-verdict
+}
+
+# No-warning twin of the missing-verdict case: identical except r1m's
+# verdict.json exists and says "indeterminate", so the table is unchanged and
+# the footer must be gone.
+test_summarize_present_verdict_twin_has_no_warnings_footer() {
+    local work="$TEST_ROOT/missing-verdict-twin/work"
+
+    write_meta "$work" false null 2
+    add_row "$work" 1 alpha r1a
+    add_verdict "$work" 1 r1a '{"final":"pass"}'
+    add_row "$work" 1 alpha r1m
+    add_verdict "$work" 1 r1m '{"final":"indeterminate"}'
+
+    write_expected "$TEST_ROOT/missing-verdict-twin.out.expected" "$HEADER_T2" \
+        "| alpha | 1 | 0 | 1 | 1/1 (100%) |" \
+        "**Overall:** 1/1 determinate runs passed (100%). 1 indeterminate."
+
+    run_script missing-verdict-twin "$work"
+    assert_exit "present verdict twin: exits 0" missing-verdict-twin 0
+    assert_stderr_empty "present verdict twin: nothing on stderr" missing-verdict-twin
+    assert_stdout_has_no_warnings "present verdict twin: no **Warnings:** in stdout" missing-verdict-twin
+    assert_stdout_exact "present verdict twin: stdout is the table only, same as the missing-verdict table" \
+        missing-verdict-twin "$TEST_ROOT/missing-verdict-twin.out.expected"
 }
 
 # Review Focus 4: some rows determinate, some missing a verdict. One warning
@@ -429,12 +521,13 @@ test_summarize_mixed_determinate_and_missing_exits_0() {
         "| beta | 0 | 1 | 0 | 0/1 (0%) |" \
         "| gamma | 0 | 0 | 2 | 0/0 (n/a) |" \
         "**Overall:** 1/2 determinate runs passed (50%). 2 indeterminate."
+    append_warnings_footer "$TEST_ROOT/mixed.out.expected" "trial-1/r1g/verdict.json" "trial-2/r2g/verdict.json"
 
     run_script mixed "$work"
     assert_exit "mixed determinate and missing: exits 0" mixed 0
     assert_stderr_exact "mixed determinate and missing: one warning per missing run, none for determinate runs" \
         mixed "$TEST_ROOT/mixed.err.expected"
-    assert_stdout_exact "mixed determinate and missing: table counts the determinate rows and the missing ones" \
+    assert_stdout_exact "mixed determinate and missing: footer lists one line per missing run, none for determinate runs" \
         mixed "$TEST_ROOT/mixed.out.expected"
 }
 
@@ -471,12 +564,13 @@ test_summarize_unparseable_verdict_warns() {
     write_expected "$TEST_ROOT/unparseable.out.expected" "$HEADER_T2" \
         "| alpha | 1 | 0 | 1 | 1/1 (100%) |" \
         "**Overall:** 1/1 determinate runs passed (100%). 1 indeterminate."
+    append_warnings_footer "$TEST_ROOT/unparseable.out.expected" "trial-1/r1a/verdict.json"
 
     run_script unparseable "$work"
     assert_exit "unparseable verdict: exits 0" unparseable 0
     assert_stderr_exact "unparseable verdict: stderr is exactly one warning naming trial-1/r1a/verdict.json" \
         unparseable "$TEST_ROOT/unparseable.err.expected"
-    assert_stdout_exact "unparseable verdict: the table still prints, run counted indeterminate" \
+    assert_stdout_exact "unparseable verdict: the table prints, run counted indeterminate, footer names trial-1/r1a/verdict.json" \
         unparseable "$TEST_ROOT/unparseable.out.expected"
 }
 
@@ -505,12 +599,14 @@ test_summarize_verdict_without_string_final_warns() {
     write_expected "$TEST_ROOT/no-string-final.out.expected" "$HEADER_T1" \
         "| alpha | 0 | 0 | 4 | 0/0 (n/a) |" \
         "**Overall:** 0/0 determinate runs passed (n/a). 4 indeterminate."
+    append_warnings_footer "$TEST_ROOT/no-string-final.out.expected" \
+        "trial-1/r1/verdict.json" "trial-1/r2/verdict.json" "trial-1/r3/verdict.json" "trial-1/r4/verdict.json"
 
     run_script no-string-final "$work"
     assert_exit "verdict without string .final: exits 0" no-string-final 0
     assert_stderr_exact "verdict without string .final: {} / null / number / empty file each warn with their path" \
         no-string-final "$TEST_ROOT/no-string-final.err.expected"
-    assert_stdout_exact "verdict without string .final: all four counted indeterminate" \
+    assert_stdout_exact "verdict without string .final: all four counted indeterminate and listed in the footer" \
         no-string-final "$TEST_ROOT/no-string-final.out.expected"
 }
 
@@ -569,21 +665,59 @@ test_summarize_unrecognised_final_string_warns() {
     write_expected "$TEST_ROOT/unrecognised-final.out.expected" "$HEADER_T1" \
         "| alpha | 0 | 0 | 5 | 0/0 (n/a) |" \
         "**Overall:** 0/0 determinate runs passed (n/a). 5 indeterminate."
+    append_warnings_footer "$TEST_ROOT/unrecognised-final.out.expected" \
+        "trial-1/r1/verdict.json" "trial-1/r2/verdict.json" "trial-1/r3/verdict.json" \
+        "trial-1/r4/verdict.json" "trial-1/r5/verdict.json"
 
     run_script unrecognised-final "$work"
     assert_exit "unrecognised .final string: exits 0" unrecognised-final 0
     assert_stderr_exact "unrecognised .final string: \"PASS\" / \"pass \" / \"\" / \"error\" / two documents each warn once with their path" \
         unrecognised-final "$TEST_ROOT/unrecognised-final.err.expected"
-    assert_stdout_exact "unrecognised .final string: the table still prints, all five counted indeterminate" \
+    assert_stdout_exact "unrecognised .final string: the table prints, all five counted indeterminate and listed in the footer" \
         unrecognised-final "$TEST_ROOT/unrecognised-final.out.expected"
 }
 
+# Twin pair for one unrecognised .final: "PASS" warns and lands in the footer;
+# the only change in the twin is the .final value, a recognised
+# "indeterminate", which counts the same cell and prints no footer.
+test_summarize_unrecognised_final_twin_has_no_warnings_footer() {
+    local warned="$TEST_ROOT/final-pair-warned/work"
+    local twin="$TEST_ROOT/final-pair-twin/work"
+
+    write_meta "$warned" false null 1
+    add_row "$warned" 1 alpha r1
+    add_verdict "$warned" 1 r1 '{"final":"PASS"}'
+    write_expected "$TEST_ROOT/final-pair-warned.out.expected" "$HEADER_T1" \
+        "| alpha | 0 | 0 | 1 | 0/0 (n/a) |" \
+        "**Overall:** 0/0 determinate runs passed (n/a). 1 indeterminate."
+    cp "$TEST_ROOT/final-pair-warned.out.expected" "$TEST_ROOT/final-pair-twin.out.expected"
+    append_warnings_footer "$TEST_ROOT/final-pair-warned.out.expected" "trial-1/r1/verdict.json"
+
+    write_meta "$twin" false null 1
+    add_row "$twin" 1 alpha r1
+    add_verdict "$twin" 1 r1 '{"final":"indeterminate"}'
+
+    run_script final-pair-warned "$warned"
+    run_script final-pair-twin "$twin"
+
+    assert_exit "unrecognised .final \"PASS\": exits 0" final-pair-warned 0
+    assert_stdout_exact "unrecognised .final \"PASS\": footer names trial-1/r1/verdict.json" \
+        final-pair-warned "$TEST_ROOT/final-pair-warned.out.expected"
+    assert_exit "recognised .final twin: exits 0" final-pair-twin 0
+    assert_stderr_empty "recognised .final twin: nothing on stderr" final-pair-twin
+    assert_stdout_has_no_warnings "recognised .final twin: no **Warnings:** in stdout" final-pair-twin
+    assert_stdout_exact "recognised .final twin: stdout is the table only" \
+        final-pair-twin "$TEST_ROOT/final-pair-twin.out.expected"
+}
+
 test_summarize_missing_verdict_warns_with_run_path
+test_summarize_present_verdict_twin_has_no_warnings_footer
 test_summarize_mixed_determinate_and_missing_exits_0
 test_summarize_indeterminate_verdict_does_not_warn
 test_summarize_unparseable_verdict_warns
 test_summarize_verdict_without_string_final_warns
 test_summarize_unrecognised_final_string_warns
+test_summarize_unrecognised_final_twin_has_no_warnings_footer
 test_summarize_empty_run_id_row_does_not_warn
 
 if [[ "$FAILURES" -gt 0 ]]; then

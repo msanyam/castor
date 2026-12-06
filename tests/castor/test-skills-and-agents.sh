@@ -368,8 +368,8 @@ fi
 
 # --- contract edge cases E5 and E6: text-presence checks ------------------
 # docs/castor/specs/2026-12-05-contract-edge-cases.md `### E5` and `### E6`.
-# Each check pins key tokens, not exact wording, so a rewording passes and a
-# removal fails.
+# Most checks pin key tokens, not exact wording, so a rewording passes and a
+# removal fails; the E5 checks assert whole sentences (see there).
 
 # window_has <file> <anchor> <needle> <radius>: true when <needle> appears on a
 # line within <radius> lines of a line containing <anchor> (fixed strings).
@@ -413,21 +413,25 @@ line_has_all() {
 # Each check anchors on the existing prose of its step, not on the bare command, so
 # deleting the phrase from one step cannot be covered by the other.
 CODE_REVIEWER="$AGENTS_DIR/code-reviewer.md"
-E5_PHRASE='no other review of this PR is running'
+# The whole sentence is asserted, not a phrase. Why: a bare phrase can survive in a
+# sentence that no longer tells the human to wait. The two sentences differ in case
+# (`Say` / `say`), so one place cannot cover the other.
+E5_STEP2='Say to run it only when no other review of this PR is running.'
+E5_STEP7='say to run it only when no other review of this PR is running.'
 # Step 2 (`create` failed, `<path> already exists`, a leftover worktree): the case
 # spec E5 exists for.
 if [ -f "$CODE_REVIEWER" ] \
-    && window_has "$CODE_REVIEWER" 'already exists' "$E5_PHRASE" 1; then
-  pass "agents/code-reviewer.md step 2 (leftover worktree) limits the recovery command to when $E5_PHRASE"
+    && window_has "$CODE_REVIEWER" 'already exists' "$E5_STEP2" 1; then
+  pass "agents/code-reviewer.md step 2 (leftover worktree) has the sentence: $E5_STEP2"
 else
-  fail "agents/code-reviewer.md step 2 (leftover worktree) limits the recovery command to when $E5_PHRASE"
+  fail "agents/code-reviewer.md step 2 (leftover worktree) has the sentence: $E5_STEP2"
 fi
 # Step 7 (removal failed, manual command under `## Agents`).
 if [ -f "$CODE_REVIEWER" ] \
-    && window_has "$CODE_REVIEWER" 'If removal fails' "$E5_PHRASE" 1; then
-  pass "agents/code-reviewer.md step 7 (removal failed) limits the manual command to when $E5_PHRASE"
+    && window_has "$CODE_REVIEWER" 'If removal fails' "$E5_STEP7" 1; then
+  pass "agents/code-reviewer.md step 7 (removal failed) has the sentence: $E5_STEP7"
 else
-  fail "agents/code-reviewer.md step 7 (removal failed) limits the manual command to when $E5_PHRASE"
+  fail "agents/code-reviewer.md step 7 (removal failed) has the sentence: $E5_STEP7"
 fi
 
 # E6: sources.md guards ENC at 200 characters and documents the two limits.
@@ -554,6 +558,80 @@ if [ -f "$IMPROVE_SKILL" ] \
   pass "skills/improve-agents/SKILL.md stops on an agents-improver return that starts with ## Status:"
 else
   fail "skills/improve-agents/SKILL.md stops on an agents-improver return that starts with ## Status:"
+fi
+
+# --- pending items P7 and P9: text checks ---------------------------------
+# docs/castor/specs/2026-12-06-pending-items.md `### P7` and `### P9`.
+
+# after_marker_has_all <file> <anchor> <marker> <token...>: on the first line holding
+# <anchor> and <marker>, the text after the first <marker> contains every token
+# (fixed strings; a leading '!' means it must NOT contain it).
+after_marker_has_all() {
+  local file="$1" anchor="$2" marker="$3"
+  shift 3
+  awk -v anchor="$anchor" -v marker="$marker" -v toks="$(printf '%s\034' "$@")" '
+    BEGIN { n = split(toks, t, "\034") - 1 }
+    index($0, anchor) && (p = index($0, marker)) {
+      rest = substr($0, p + length(marker))
+      ok = 1
+      for (i = 1; i <= n; i++) {
+        tok = t[i]
+        if (substr(tok, 1, 1) == "!") { if (index(rest, substr(tok, 2))) ok = 0 }
+        else if (!index(rest, tok)) ok = 0
+      }
+      if (ok) { found = 1; exit }
+    }
+    END { exit found ? 0 : 1 }' "$file"
+}
+
+# section_line_has_all <file> <heading> <token...>: one line inside the section that
+# starts at the line equal to <heading> and ends before the next line starting
+# with '## ' holds every token (fixed strings). Anchors the check to the section, not
+# to the file.
+section_line_has_all() {
+  local file="$1" heading="$2"
+  shift 2
+  awk -v heading="$heading" -v toks="$(printf '%s\034' "$@")" '
+    BEGIN { n = split(toks, t, "\034") - 1 }
+    $0 == heading { inside = 1; next }
+    /^## / { inside = 0 }
+    inside {
+      ok = 1
+      for (i = 1; i <= n; i++) if (!index($0, t[i])) ok = 0
+      if (ok) { found = 1; exit }
+    }
+    END { exit found ? 0 : 1 }' "$file"
+}
+
+# P7: the worktree base default no longer carries the inferred Why; the Why cites
+# `shared/base-branch` and the literal default it replaced. Why: the old sentence
+# ("guessing a base ...") was inferred, and no spec states it.
+WORKTREE_SKILL="$REPO_ROOT/skills/worktree/SKILL.md"
+if [ -f "$WORKTREE_SKILL" ] \
+    && line_has_all "$WORKTREE_SKILL" 'With neither, it exits 1' '!guessing a base'; then
+  pass "skills/worktree/SKILL.md base default no longer says 'guessing a base'"
+else
+  fail "skills/worktree/SKILL.md base default no longer says 'guessing a base'"
+fi
+# The base-default line already names `shared/base-branch` before its Why, so the
+# tokens are matched only in the text after `Why:`.
+if [ -f "$WORKTREE_SKILL" ] \
+    && after_marker_has_all "$WORKTREE_SKILL" 'With neither, it exits 1' 'Why:' \
+         'shared/base-branch' 'a literal default of'; then
+  pass "skills/worktree/SKILL.md base default Why names shared/base-branch and 'a literal default of'"
+else
+  fail "skills/worktree/SKILL.md base default Why names shared/base-branch and 'a literal default of'"
+fi
+
+# P9: the improver's `## Return` says a `## Status:` return has that heading and none
+# of the five. Why: the caller keys on that heading, and a reader of the Return
+# section alone would add the five.
+if [ -f "$IMPROVER" ] \
+    && section_line_has_all "$IMPROVER" '## Return' \
+         '## Status: BLOCKED' '## Status: NEEDS_CONTEXT' 'none of the five headings'; then
+  pass "agents/agents-improver.md ## Return says a ## Status: return has none of the five headings"
+else
+  fail "agents/agents-improver.md ## Return says a ## Status: return has none of the five headings"
 fi
 
 # --- absence checks: every path the Phase 7 cut deletes stays deleted ----

@@ -66,6 +66,8 @@ First prompt line: `since=<YYYY-MM-DD> run=<abs dir>`. Anything else: return `##
 
 Prose `##` headings, in this order, and nothing before them.
 
+A return that starts `## Status: BLOCKED` or `## Status: NEEDS_CONTEXT` has that heading and its reason, and none of the five headings. Why: the caller keys on that heading, and a reader of the Return section alone would add the five.
+
 - `## Metrics`: the four metrics from metrics.md, then `truncated: <PR numbers>`, `classifier <a|b|c>: N unparsed`, and the count of gate lines with no `why`.
 - `## Signals`: a table of rule id, source types, signal count, level and verdict (`edit`, `below threshold`, `dropped: <check>`), then any memories listed for deletion.
 - `## PR body`: the metrics, the signal table without memory names, each edit with its evidence, the dropped edits, the rules listed for deletion, and the global-config and plugin patches.

@@ -5,6 +5,12 @@
 # Usage: summarize-baseline <work-dir>
 #   Reads <work-dir>/meta.json, <work-dir>/trial-*/batches/*/results.jsonl and
 #   <work-dir>/trial-<n>/<run_id>/verdict.json. Prints the baseline markdown on stdout.
+#   When a verdict warning fired (see outcomes() below), stdout also ends with a blank line, a
+#   "**Warnings:**" line and one "- no pass/fail verdict at <path>" line per warning, the path
+#   relative to the work dir. Without a warning the output has no footer.
+#   Why: the baseline file is the record a later reader trusts, and a warning on stderr alone is
+#   gone once the terminal closes; a path relative to the work dir keeps the local directory out
+#   of that file.
 # Exit codes: 0 ok, 1 bad input, 2 usage.
 set -euo pipefail
 
@@ -35,22 +41,25 @@ for f in "${rows[@]}"; do
   }
 done
 
-# One "scenario<TAB>outcome" line per counted row. Rows skipped by the matrix before anything
+# One "scenario<TAB>outcome" line per counted row, plus a third "<TAB>relative verdict path"
+# field on a line that warned (the footer is built from those; the table ignores the field). Rows skipped by the matrix before anything
 # runs (reasons from evals/src/contracts/batch.ts) are dropped; any other skip reason
 # (stopped, rate-limited) is a cell that should have run, so it counts as indeterminate.
 # A row with a run_id whose verdict.json is missing, unparseable, holds anything but a single
 # document, or whose .final is not exactly "pass", "fail" or "indeterminate" (absent, non-string,
 # other string, e.g. "PASS" or "error") also counts as indeterminate but warns with the path.
 # Why: a grader that renames or re-cases its enum would otherwise turn every cell into a silent
-# indeterminate with exit 0 after hours of paid trials.
+# indeterminate with exit 0 after hours of paid trials. The warning also goes to stdout as the
+# footer, since stderr never reaches the committed baseline file.
 # A row with no run_id is already reported in the table, and an "indeterminate" .final is a real
 # grader verdict, so neither warns. Warnings never change the exit code.
 outcomes() {
-  local f trial scenario run_id final verdict
+  local f trial scenario run_id final verdict rel
   for f in "${rows[@]}"; do
     trial="${f%/batches/*}"
     while IFS=$'\t' read -r scenario run_id; do
       final=indeterminate
+      rel=""
       if [ -n "$run_id" ]; then
         verdict="$trial/$run_id/verdict.json"
         # -s: a file that is not exactly one document (empty, or two) yields no output, so it
@@ -58,9 +67,15 @@ outcomes() {
         if ! final="$(jq -ers 'if length == 1 then .[0].final | select(. == "pass" or . == "fail" or . == "indeterminate") else empty end' "$verdict" 2>/dev/null)"; then
           echo "summarize-baseline: no pass/fail verdict at $verdict" >&2
           final=indeterminate
+          rel="${verdict#"${work%/}"/}"
+          rel="${rel#/}"
         fi
       fi
-      printf '%s\t%s\n' "$scenario" "$final"
+      if [ -n "$rel" ]; then
+        printf '%s\t%s\t%s\n' "$scenario" "$final" "$rel"
+      else
+        printf '%s\t%s\n' "$scenario" "$final"
+      fi
     done < <(jq -r 'select(.skipped as $s | ["directive", "draft", "tier", "harness", "os"] | index($s) | not) | [.scenario, (if .skipped then "" else (.run_id // "") end)] | @tsv' "$f")
   done
 }
@@ -94,3 +109,8 @@ printf '%s\n' "$lines" | LC_ALL=C sort -t "$(printf '\t')" -k1,1 | awk -F '\t' '
     sub(/^[0-9]+\/[0-9]+ /, "", r)
     printf "\n**Overall:** %d/%d determinate runs passed %s. %d indeterminate.\n", P, P + F, r, I
   }'
+
+warnings="$(printf '%s\n' "$lines" | awk -F '\t' '$3 != "" { print "- no pass/fail verdict at " $3 }')"
+if [ -n "$warnings" ]; then
+  printf '\n**Warnings:**\n%s\n' "$warnings"
+fi

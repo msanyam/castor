@@ -834,6 +834,25 @@ run_preflight() {
         "$2" "$3"
 }
 
+# make_token <length>: prints a fake subscription token of exactly that many
+# characters (the sk-ant-oat01- prefix, then x). Built at run time so no token-
+# shaped literal sits in this file. Why: the P4 floor is a length check, so the
+# fixtures must be able to sit exactly on both sides of it.
+make_token() {
+    awk -v n="$1" 'BEGIN { s = "sk-ant-oat01-"; while (length(s) < n) s = s "x"; print s }'
+}
+
+# put_env_file <evals_dir> <file name> <line>: writes one line into
+# <evals_dir>/<file name> (.env or .env.local), creating the dir.
+put_env_file() {
+    mkdir -p "$1"
+    printf '%s\n' "$3" >"$1/$2"
+}
+
+# Length of every "valid" fixture token: at least the 50-character floor, near
+# the 108 of a real one.
+VALID_TOKEN_LEN=108
+
 # oauth_token_configured: a placeholder token fails. Why: on 2026-11-08
 # evals/.env held a 7-character placeholder that would have failed only after
 # staging, inside every paid run. The function result is checked directly, and
@@ -846,7 +865,7 @@ test_oauth_token_configured_placeholder_fails() {
     good="$root/good"
     fakebin="$root/fakebin"
     make_evals_dir "$bad" 'CLAUDE_CODE_OAUTH_TOKEN=xxxxxxx'
-    make_evals_dir "$good" 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-x'
+    make_evals_dir "$good" "CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$VALID_TOKEN_LEN")"
     make_fake_bin "$fakebin"
 
     run_oauth oauth_placeholder "$bad"
@@ -873,8 +892,8 @@ test_oauth_token_configured_env_file_token_passes() {
     root="$(new_root oauth_file)"
     plain="$root/plain"
     quoted="$root/quoted"
-    make_evals_dir "$plain" 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-x'
-    make_evals_dir "$quoted" 'CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-x"'
+    make_evals_dir "$plain" "CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$VALID_TOKEN_LEN")"
+    make_evals_dir "$quoted" "CLAUDE_CODE_OAUTH_TOKEN=\"$(make_token "$VALID_TOKEN_LEN")\""
 
     run_oauth oauth_file "$plain"
     assert_exit "an sk-ant-oat token only in .env passes (exit 0)" oauth_file 0
@@ -893,13 +912,160 @@ test_oauth_token_configured_env_overrides_file() {
     placeholder="$root/placeholder"
     good="$root/good"
     make_evals_dir "$placeholder" 'CLAUDE_CODE_OAUTH_TOKEN=xxxxxxx'
-    make_evals_dir "$good" 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-file'
+    make_evals_dir "$good" "CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$VALID_TOKEN_LEN")"
 
-    run_oauth oauth_env_good "$placeholder" "sk-ant-oat01-env"
+    run_oauth oauth_env_good "$placeholder" "$(make_token "$VALID_TOKEN_LEN")"
     assert_exit "an exported sk-ant-oat token passes over a placeholder .env" oauth_env_good 0
 
     run_oauth oauth_env_bad "$good" "xxxxxxx"
     assert_exit "an exported placeholder fails even when .env holds a good token" oauth_env_bad 1
+}
+
+# assert_stderr_matches <description> <name> <extended regex>
+assert_stderr_matches() {
+    local description="$1"
+    local name="$2"
+    local pattern="$3"
+
+    if grep -Eq -- "$pattern" "$OUT_DIR/$name.err"; then
+        pass "$description"
+    else
+        fail "$description"
+        echo "    expected stderr to match: $pattern"
+        sed 's/^/      stderr: /' "$OUT_DIR/$name.err"
+    fi
+}
+
+# oauth_token_configured (P4): bun loads .env.local over .env (verified with bun
+# 1.4.4), so the token is read from .env.local first. Why: a token only in
+# .env.local is a configured token, and checking only .env checks the wrong file.
+test_oauth_token_configured_env_local_only_passes() {
+    local root only
+    root="$(new_root oauth_local_only)"
+    only="$root/only"
+    put_env_file "$only" .env.local "CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$VALID_TOKEN_LEN")"
+
+    run_oauth oauth_local_only "$only"
+    assert_exit "a valid token only in .env.local passes (exit 0)" oauth_local_only 0
+}
+
+# oauth_token_configured (P4): .env.local wins over .env in both directions.
+# Why: a short stub in .env.local overrides a good .env and fails inside every
+# paid run, so passing on the .env token would be a false green. The reverse
+# direction stops an implementation that merely prefers .env.
+test_oauth_token_configured_env_local_wins_over_env() {
+    local root stub_local good_local
+    root="$(new_root oauth_local_wins)"
+    stub_local="$root/stub_local"
+    good_local="$root/good_local"
+    put_env_file "$stub_local" .env "CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$VALID_TOKEN_LEN")"
+    put_env_file "$stub_local" .env.local 'CLAUDE_CODE_OAUTH_TOKEN=xxxxxxx'
+    put_env_file "$good_local" .env 'CLAUDE_CODE_OAUTH_TOKEN=xxxxxxx'
+    put_env_file "$good_local" .env.local "CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$VALID_TOKEN_LEN")"
+
+    run_oauth oauth_local_stub "$stub_local"
+    assert_exit "a stub in .env.local fails even when .env holds a valid token" oauth_local_stub 1
+
+    run_oauth oauth_local_good "$good_local"
+    assert_exit "a valid .env.local passes even when .env holds a stub" oauth_local_good 0
+}
+
+# oauth_token_configured (P4): a .env.local that does not define the key falls
+# through to .env, as bun does. Why: bun loads .env.local over .env, so
+# checking only .env checks the wrong file. The both-missing control stops an
+# always-pass implementation.
+test_oauth_token_configured_env_local_without_key_falls_through() {
+    local root through none
+    root="$(new_root oauth_fallthrough)"
+    through="$root/through"
+    none="$root/none"
+    put_env_file "$through" .env "CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$VALID_TOKEN_LEN")"
+    put_env_file "$through" .env.local 'OTHER_SETTING=1'
+    put_env_file "$none" .env 'OTHER_SETTING=1'
+    put_env_file "$none" .env.local 'OTHER_SETTING=2'
+
+    run_oauth oauth_fallthrough "$through"
+    assert_exit "a .env.local without the key falls through to a valid .env" oauth_fallthrough 0
+
+    run_oauth oauth_neither "$none"
+    assert_exit "control: neither file defines the key (exit 1)" oauth_neither 1
+}
+
+# oauth_token_configured (P4): the 50-character floor, on both sides, bare and
+# double-quoted. Why: a prefix-only check passes a short stub that fails inside
+# every paid run. The quoted 49 case proves the closing quote is not counted: a
+# check that measured the value with its closing quote would see 50 and pass.
+test_oauth_token_configured_length_floor_is_50_characters() {
+    local root len form line
+    root="$(new_root oauth_floor)"
+
+    for len in 50 49; do
+        for form in bare quoted; do
+            if [[ "$form" == bare ]]; then
+                line="CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$len")"
+            else
+                line="CLAUDE_CODE_OAUTH_TOKEN=\"$(make_token "$len")\""
+            fi
+            put_env_file "$root/$form-$len" .env "$line"
+            run_oauth "oauth_floor_${form}_$len" "$root/$form-$len"
+        done
+    done
+
+    # The fixtures really have the lengths the case names claim.
+    assert_true "the 50-character fixture is 50 characters" \
+        test "$(make_token 50 | tr -d '\n' | wc -c | tr -d ' ')" = 50
+    assert_true "the 49-character fixture is 49 characters" \
+        test "$(make_token 49 | tr -d '\n' | wc -c | tr -d ' ')" = 49
+
+    assert_exit "a bare 50-character token passes" oauth_floor_bare_50 0
+    assert_exit "a bare 49-character token fails" oauth_floor_bare_49 1
+    assert_exit "a double-quoted 50-character token passes" oauth_floor_quoted_50 0
+    assert_exit "a double-quoted 49-character token fails (closing quote not counted)" \
+        oauth_floor_quoted_49 1
+}
+
+# oauth_token_configured (P4): an exported valid token passes while both files
+# hold stubs. Why: bun does not override an exported variable, so the exported
+# value is what the harness uses and the stub files are irrelevant.
+test_oauth_token_configured_exported_token_beats_stub_files() {
+    local root stubs
+    root="$(new_root oauth_export_stubs)"
+    stubs="$root/stubs"
+    put_env_file "$stubs" .env 'CLAUDE_CODE_OAUTH_TOKEN=xxxxxxx'
+    put_env_file "$stubs" .env.local 'CLAUDE_CODE_OAUTH_TOKEN=xxxxxxx'
+
+    run_oauth oauth_export_stubs "$stubs" "$(make_token "$VALID_TOKEN_LEN")"
+    assert_exit "an exported valid token passes over stub .env and .env.local" oauth_export_stubs 0
+}
+
+# preflight (P4): the token die names the sources and both rules, and never the
+# token. Why: the human fixing it must know .env.local is read first and what
+# the floor is; a die that names only .env sends them to the wrong file. The
+# wording of the floor is not frozen in the spec, so "50 characters" and
+# "50-character" both count.
+test_preflight_short_token_die_names_sources_and_rules() {
+    local root short fakebin short_token
+    root="$(new_root pf_token_msg)"
+    short="$root/short"
+    fakebin="$root/fakebin"
+    short_token="$(make_token 49)"
+    put_env_file "$short" .env "CLAUDE_CODE_OAUTH_TOKEN=$short_token"
+    make_fake_bin "$fakebin"
+
+    run_preflight pf_token_msg "$short" "$fakebin"
+    assert_exit "preflight with a 49-character token exits 1" pf_token_msg 1
+    assert_stderr_contains "the die message names .env.local" pf_token_msg ".env.local"
+    # Strip every .env.local first so the remaining ".env" is the plain file.
+    if sed 's/\.env\.local//g' "$OUT_DIR/pf_token_msg.err" | grep -Fq -- ".env"; then
+        pass "the die message names .env separately from .env.local"
+    else
+        fail "the die message names .env separately from .env.local"
+        sed 's/^/      stderr: /' "$OUT_DIR/pf_token_msg.err"
+    fi
+    assert_stderr_contains "the die message names the sk-ant-oat prefix rule" pf_token_msg "sk-ant-oat"
+    assert_stderr_matches "the die message names the 50-character floor" \
+        pf_token_msg '(^|[^0-9])50[ -]char'
+    assert_stderr_not_contains "the die message does not print the token" pf_token_msg "$short_token"
 }
 
 # claude_responds: a claude that hangs on --version fails within the bound. Why:
@@ -909,7 +1075,8 @@ test_oauth_token_configured_env_overrides_file() {
 # its own, 142 means the alarm had to kill it. Why 40s: a 15s alarm around the
 # 10s real wait left a 1.5x margin, which flaked under load. The fake claude
 # execs sleep so the function's kill reaches the sleeper and nothing outlives
-# the test.
+# the test. P5: a timeout returns 124, the timeout status, not 1, so an
+# early failure's own status stays distinguishable from it.
 test_claude_responds_hung_claude_fails() {
     local root hung ok saved
     root="$(new_root claude_hung)"
@@ -928,7 +1095,59 @@ test_claude_responds_hung_claude_fails() {
     TIMEOUT_SECONDS=40
     run_in_sourced claude_hung 'PATH="$2:$PATH"; claude_responds' "$hung"
     TIMEOUT_SECONDS="$saved"
-    assert_exit "a claude that hangs on --version fails with exit 1 before the 40s alarm" claude_hung 1
+    assert_exit "a claude that hangs on --version fails with exit 124 before the 40s alarm" claude_hung 124
+}
+
+# run_preflight_stubbed <name> <evals_dir> <fake_bin_dir> <snippet>: like
+# run_preflight, with <snippet> evaluated first (to stub a function).
+run_preflight_stubbed() {
+    run_in_sourced "$1" \
+        'unset CLAUDE_CODE_OAUTH_TOKEN; EVALS_DIR="$2"; PATH="$3:$PATH"; eval "$4"; preflight' \
+        "$2" "$3" "$4"
+}
+
+# claude_responds and preflight (P5): an early failure is reported as its own
+# status, not as a timeout. Why: a claude that exits non-zero at once is broken,
+# not slow, and "did not answer within 10s" sends the human to the wrong fix.
+# The timeout wording is checked with claude_responds stubbed to return 124, so
+# this case adds no second 10s sleeper; the real 124 comes from the hung case
+# above.
+test_preflight_claude_failure_wording_matches_cause() {
+    local root early evals fakebin
+    root="$(new_root claude_early)"
+    early="$root/early"
+    evals="$root/evals"
+    fakebin="$root/fakebin"
+    mkdir -p "$early"
+    printf '#!/bin/sh\nexit 3\n' >"$early/claude"
+    chmod +x "$early/claude"
+    make_evals_dir "$evals" "CLAUDE_CODE_OAUTH_TOKEN=$(make_token "$VALID_TOKEN_LEN")"
+    make_fake_bin "$fakebin"
+
+    # claude_responds passes the child's own status through.
+    run_in_sourced claude_early 'PATH="$2:$PATH"; claude_responds' "$early"
+    assert_exit "a claude that exits 3 at once makes claude_responds return 3" claude_early 3
+
+    # preflight with the early-failing claude first on PATH.
+    run_preflight pf_claude_early "$evals" "$early:$fakebin"
+    assert_exit "preflight with a claude that exits 3 exits 1" pf_claude_early 1
+    assert_stderr_contains "the message says the claude exited with status 3" \
+        pf_claude_early "exited with status 3"
+    assert_stderr_not_contains "the message does not blame a 10s timeout" \
+        pf_claude_early "did not answer within 10s"
+
+    # preflight when claude_responds reports a timeout.
+    run_preflight_stubbed pf_claude_timeout "$evals" "$fakebin" 'claude_responds() { return 124; }'
+    assert_exit "preflight with a timed-out claude exits 1" pf_claude_timeout 1
+    assert_stderr_contains "the message says the claude did not answer within 10s" \
+        pf_claude_timeout "did not answer within 10s"
+    assert_stderr_not_contains "the timeout message does not claim an exit status" \
+        pf_claude_timeout "exited with status"
+
+    # Control: with an answering claude and a valid token, preflight passes, so
+    # the failures above come from claude and not from a missing tool or token.
+    run_preflight pf_claude_ok "$evals" "$fakebin"
+    assert_exit "control: preflight with an answering claude and a valid token exits 0" pf_claude_ok 0
 }
 
 # assert_stdout_lacks_line <description> <name> <line>
@@ -1035,6 +1254,88 @@ test_run_trial_host_stats_failure_does_not_start_bun() {
     assert_true "control: the host-stats fixture was written" test -s "$work/host-stats-1.json"
 }
 
+# make_main_fixture <root>: a castor repo (with a stub stage-scenarios) and an
+# evals repo, both seeded, plus an empty runs root, under <root>.
+make_main_fixture() {
+    make_seed_repo "$1/castor"
+    make_seed_repo "$1/evals"
+    mkdir -p "$1/castor/scripts/evals" "$1/runs"
+    printf '#!/bin/sh\nexit 0\n' >"$1/castor/scripts/evals/stage-scenarios"
+    chmod +x "$1/castor/scripts/evals/stage-scenarios"
+}
+
+# run_main_trial_fails <name> <root> [mutation]: drives main with every
+# external step stubbed (preflight, prepare_runs_root, run_trial), so nothing
+# touches /Users/Shared or starts a paid run. The stub run_trial copies meta.json
+# aside (the state main wrote before any trial), runs <mutation> (a shell
+# snippet, default no-op) against the castor repo, then fails. main then takes
+# its `run_trial || { check_drift; die }` path.
+run_main_trial_fails() {
+    run_in_sourced "$1" \
+        'FIXTURE="$2"; MUTATION="$3"
+CASTOR_ROOT="$FIXTURE/castor"; EVALS_DIR="$FIXTURE/evals"; RUNS_ROOT="$FIXTURE/runs"
+preflight() { :; }
+prepare_runs_root() { :; }
+run_trial() { cp "$WORK/meta.json" "$FIXTURE/meta.before"; eval "$MUTATION"; return 1; }
+main' \
+        "$2" "${3:-:}"
+}
+
+# work_dir_of <root>: prints the one work dir main created under <root>/runs.
+work_dir_of() {
+    find "$1/runs" -mindepth 1 -maxdepth 1 -type d | head -n 1
+}
+
+# main, P2: a trial that fails after HEAD moved must still stamp the baseline
+# dirty, warn, and then die with the existing message. Why: the die message
+# sends the human to summarize the finished trials by hand, and that summary
+# reads meta.json, so it must say dirty when castor changed under the trials.
+test_main_trial_failure_after_head_moved_marks_dirty_warns_then_dies() {
+    local root work warn_line die_line
+    root="$(new_root main_fail_moved)"
+    make_main_fixture "$root"
+
+    run_main_trial_fails main_fail_moved "$root" \
+        'git -C "$CASTOR_ROOT" commit --allow-empty -q -m moved'
+    work="$(work_dir_of "$root")"
+    assert_exit "a failed trial still exits 1" main_fail_moved 1
+    assert_true "a work dir was created, so the failure path was reached" test -n "$work"
+    assert_true "the run started clean (castor_dirty false before the trial)" \
+        test "$(jq -r '.castor_dirty' "$root/meta.before")" = false
+    assert_true "meta.json castor_dirty becomes true after the failed trial" \
+        test "$(meta_castor_dirty "$work")" = true
+    assert_stderr_contains "the drift warning is printed" main_fail_moved \
+        "warning: castor changed during the run"
+    assert_stderr_contains "the existing die message is kept" main_fail_moved \
+        "error: trial 1 failed (work dir: $work); summarize finished trials with scripts/evals/summarize-baseline $work"
+
+    warn_line="$(grep -Fn -- "warning: castor changed during the run" "$OUT_DIR/main_fail_moved.err" | head -n 1 | cut -d: -f1)" || true
+    die_line="$(grep -Fn -- "error: trial 1 failed" "$OUT_DIR/main_fail_moved.err" | head -n 1 | cut -d: -f1)" || true
+    assert_true "the drift warning comes before the die message" \
+        test -n "$warn_line" -a -n "$die_line" -a "${warn_line:-0}" -lt "${die_line:-0}"
+}
+
+# main, P2: when HEAD did not move and the tree is clean, the failure path
+# leaves meta.json alone and prints no drift warning. Why: a warning on every
+# failed trial would claim a change that did not happen. This passes on the
+# script as it was before P2 and stops an implementation that always marks dirty.
+test_main_trial_failure_unchanged_head_leaves_meta_alone() {
+    local root work
+    root="$(new_root main_fail_same)"
+    make_main_fixture "$root"
+
+    run_main_trial_fails main_fail_same "$root"
+    work="$(work_dir_of "$root")"
+    assert_exit "a failed trial with no drift exits 1" main_fail_same 1
+    assert_true "a work dir was created, so the failure path was reached" test -n "$work"
+    assert_true "meta.json is byte-identical to what main wrote before the trial" \
+        cmp -s "$root/meta.before" "$work/meta.json"
+    assert_true "meta.json castor_dirty stays false" test "$(meta_castor_dirty "$work")" = false
+    assert_stderr_not_contains "no drift warning is printed" main_fail_same "warning"
+    assert_stderr_contains "the die message is as today" main_fail_same \
+        "error: trial 1 failed (work dir: $work); summarize finished trials with scripts/evals/summarize-baseline $work"
+}
+
 # run_need_number <name> <metric> <value> [decimal]
 run_need_number() {
     run_in_sourced "$1" 'need_number "$2" "$3" "${4:-}"' "$2" "$3" "${4:-}"
@@ -1097,8 +1398,17 @@ test_refuse_existing_baseline_existing_file_dies
 test_oauth_token_configured_placeholder_fails
 test_oauth_token_configured_env_file_token_passes
 test_oauth_token_configured_env_overrides_file
+test_oauth_token_configured_env_local_only_passes
+test_oauth_token_configured_env_local_wins_over_env
+test_oauth_token_configured_env_local_without_key_falls_through
+test_oauth_token_configured_length_floor_is_50_characters
+test_oauth_token_configured_exported_token_beats_stub_files
+test_preflight_short_token_die_names_sources_and_rules
 test_claude_responds_hung_claude_fails
+test_preflight_claude_failure_wording_matches_cause
 test_run_trial_host_stats_failure_does_not_start_bun
+test_main_trial_failure_after_head_moved_marks_dirty_warns_then_dies
+test_main_trial_failure_unchanged_head_leaves_meta_alone
 test_need_number_integer_decimal_empty_text
 
 if [[ "$FAILURES" -gt 0 ]]; then
