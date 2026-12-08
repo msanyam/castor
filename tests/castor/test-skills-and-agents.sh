@@ -640,18 +640,36 @@ for rel in \
     tests/claude-code/test-executing-plans-scripts.sh \
     skills/executing-plans \
     skills/dispatching-parallel-agents \
-    skills/using-superpowers/references/codex-tools.md \
-    skills/using-superpowers/references/gemini-tools.md \
-    skills/using-superpowers/references/pi-tools.md \
-    skills/using-superpowers/references/antigravity-tools.md \
-    skills/using-superpowers/references/hermes-tools.md \
-    skills/using-superpowers/references/muse-tools.md; do
+    skills/using-castor/references/codex-tools.md \
+    skills/using-castor/references/gemini-tools.md \
+    skills/using-castor/references/pi-tools.md \
+    skills/using-castor/references/antigravity-tools.md \
+    skills/using-castor/references/hermes-tools.md \
+    skills/using-castor/references/muse-tools.md; do
   if [ ! -e "$REPO_ROOT/$rel" ]; then
     pass "$rel is deleted"
   else
     fail "$rel is deleted"
   fi
 done
+
+# --- rename: the bootstrap skill is using-castor, not using-superpowers ----
+# docs/castor/specs/2026-12-08-rename-using-castor.md R1. Why: `castor:<name>` is the
+# identity a user sees, and a stale skills/using-superpowers directory would ship a
+# second bootstrap skill under the old name. using-castor is not in SKILLS because
+# its body stays upstream text, so only its name and the old path are checked here.
+if [ ! -e "$REPO_ROOT/skills/using-superpowers" ]; then
+  pass "skills/using-superpowers does not exist"
+else
+  fail "skills/using-superpowers does not exist"
+fi
+USING_CASTOR_MD="$REPO_ROOT/skills/using-castor/SKILL.md"
+if [ -f "$USING_CASTOR_MD" ] \
+    && frontmatter_of "$USING_CASTOR_MD" | grep -q '^name: using-castor$'; then
+  pass "skills/using-castor/SKILL.md frontmatter name is using-castor"
+else
+  fail "skills/using-castor/SKILL.md frontmatter name is using-castor"
+fi
 
 # --- bad-plan fixture: the Slice 2 Try-it needs it to trigger findings -----
 # Not under skills/ or agents/, so check 10 does not scan it; leak-check it here.

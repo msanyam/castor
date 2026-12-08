@@ -13,8 +13,10 @@ Keep upstream names and conventions where castor carries upstream content; use c
 | Upstream skill dirs and `name:`s | Plugin, marketplace, repo URLs |
 | `superpowers:<name>` cross-references in upstream skill text (bridged by a one-line alias in hooks/session-start) | New skills and agents |
 | Output paths in user projects (`docs/superpowers/specs`, `docs/superpowers/plans`, `.superpowers/sdd`) | Castor config/state (`.claude/castor.yaml`, `.claude/castor/<agent>.md`, `~/.castor/`) |
-| hooks/session-start structure and the using-superpowers bootstrap | diagnose-castor |
+| hooks/session-start structure | diagnose-castor, the using-castor bootstrap |
 | Upstream tests for kept code | AGENTS.md, README, issue template |
+
+Named exception to "Upstream skill dirs and `name:`s": the bootstrap skill is `using-castor`, renamed from upstream's `using-superpowers`, because its name is the `castor:<name>` identity a user sees (the `diagnose-castor` precedent). Only its `name:` line changed; the body is still upstream text.
 
 Edit an upstream file only when castor must behave differently, and keep the edit minimal. Why: each edit is a future merge conflict.
 
@@ -26,7 +28,7 @@ git fetch superpowers
 git merge superpowers/main
 ```
 
-Upstream files castor edits in place: hooks/session-start, skills/brainstorming/scripts/server.cjs, skills/using-superpowers/SKILL.md, skills/writing-plans/SKILL.md, skills/writing-skills/SKILL.md, skills/subagent-driven-development/SKILL.md, tests/brainstorm-server/branding.test.js, tests/hooks/test-session-start.sh, tests/claude-code/run-skill-tests.sh, skills/diagnose-castor/**, tests/diagnose-castor/**, `.github/ISSUE_TEMPLATE/diagnosis_report.md`, `.gitignore`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, README.md, AGENTS.md.
+Upstream files castor edits in place: hooks/session-start, skills/brainstorming/scripts/server.cjs, skills/using-castor/SKILL.md (the directory was renamed from skills/using-superpowers with `git mv`, so upstream merges follow the rename), skills/writing-plans/SKILL.md, skills/writing-skills/SKILL.md, skills/subagent-driven-development/SKILL.md, tests/brainstorm-server/branding.test.js, tests/hooks/test-session-start.sh, tests/claude-code/run-skill-tests.sh, skills/diagnose-castor/**, tests/diagnose-castor/**, `.github/ISSUE_TEMPLATE/diagnosis_report.md`, `.gitignore`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, README.md, AGENTS.md.
 
 Conflict rules:
 

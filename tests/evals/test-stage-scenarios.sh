@@ -355,7 +355,137 @@ test_stage_scenarios_clean_rewrite_emits_no_warning() {
     fi
 }
 
+# --- using-superpowers is renamed to using-castor (R3, Task 1.3) ---------------
+# Why: skills/using-superpowers becomes skills/using-castor, so a scenario that
+# tells the agent to load superpowers:using-superpowers would otherwise be
+# staged against a skill that does not exist.
+
+# assert_quiet_run <description>: the last run_stage_split exited 0 with no
+# stdout and no stderr (no leftover-superpowers warning for rewritten text).
+assert_quiet_run() {
+    local description="$1"
+
+    if [[ "$STAGE_RC" -eq 0 && -z "$STAGE_ERR" && -z "$STAGE_OUT" ]]; then
+        pass "$description"
+    else
+        fail "$description"
+        echo "    exit $STAGE_RC"
+        printf '%s\n' "$STAGE_ERR" | sed 's/^/      stderr: /'
+        printf '%s\n' "$STAGE_OUT" | sed 's/^/      stdout: /'
+    fi
+}
+
+# assert_src_unmodified <description> <before-copy> <src>
+assert_src_unmodified() {
+    local description="$1"
+    local before="$2"
+    local src="$3"
+
+    if diff -r "$before" "$src" > /dev/null; then
+        pass "$description"
+    else
+        fail "$description"
+        diff -r "$before" "$src" | sed 's/^/      /'
+    fi
+}
+
+# Prefixed name: the bare rule runs first (superpowers:using-superpowers ->
+# superpowers:using-castor), then the generic rule gives castor:using-castor.
+# Other skills on the same line still take the generic rule only.
+test_stage_scenarios_prefixed_using_superpowers_becomes_castor_using_castor() {
+    local src dst before
+
+    src="$(make_src using-prefixed)"
+    dst="$TEST_ROOT/using-prefixed/dst"
+    before="$TEST_ROOT/using-prefixed/before"
+    mkdir -p "$src/scen"
+    printf 'Load `superpowers:using-superpowers` first, then `superpowers:brainstorming`.\n' \
+        > "$src/scen/story.md"
+    cp -R "$src" "$before"
+    run_stage_split "$src" "$dst"
+
+    assert_file_equals \
+        "using-superpowers: story.md superpowers:using-superpowers becomes castor:using-castor, other skills take the generic rewrite" \
+        "$dst/scen/story.md" \
+        $'Load `castor:using-castor` first, then `castor:brainstorming`.\n'
+    assert_quiet_run "using-superpowers: a fully rewritten story.md stages with no output"
+    assert_src_unmodified "using-superpowers: the source tree is left untouched" "$before" "$src"
+}
+
+# Bare words (the scenario's grading criteria) are rewritten without a prefix.
+test_stage_scenarios_bare_using_superpowers_words_become_using_castor() {
+    local src dst before
+
+    src="$(make_src using-bare)"
+    dst="$TEST_ROOT/using-bare/dst"
+    before="$TEST_ROOT/using-bare/before"
+    mkdir -p "$src/scen"
+    printf 'under the using-superpowers references/ directory (e.g. codex-tools.md)\nusing-superpowers'"'"' Platform Adaptation section\n' \
+        > "$src/scen/story.md"
+    cp -R "$src" "$before"
+    run_stage_split "$src" "$dst"
+
+    assert_file_equals \
+        "using-superpowers: bare words 'references/' and ''Platform' become using-castor" \
+        "$dst/scen/story.md" \
+        $'under the using-castor references/ directory (e.g. codex-tools.md)\nusing-castor\' Platform Adaptation section\n'
+    assert_quiet_run "using-superpowers: rewritten bare words stage with no output"
+    assert_src_unmodified "using-superpowers: the source tree is left untouched for bare words" "$before" "$src"
+}
+
+# Control for the lookarounds (?<![a-z0-9-]) and (?![a-z0-9-]): a longer skill
+# name that merely starts with using-superpowers belongs to the generic rule.
+# \b would rewrite it to using-castor-extra, because - is a non-word character.
+# This passes before the change too (nothing rewrites using-superpowers yet);
+# it guards the implementation against a \b regression.
+test_stage_scenarios_using_superpowers_extra_twin_takes_generic_rule() {
+    local src dst before
+
+    src="$(make_src using-twin)"
+    dst="$TEST_ROOT/using-twin/dst"
+    before="$TEST_ROOT/using-twin/before"
+    mkdir -p "$src/scen"
+    printf 'Load superpowers:using-superpowers-extra now.\n' > "$src/scen/story.md"
+    cp -R "$src" "$before"
+    run_stage_split "$src" "$dst"
+
+    assert_file_equals \
+        "using-superpowers: the -extra twin becomes castor:using-superpowers-extra, not castor:using-castor-extra" \
+        "$dst/scen/story.md" \
+        $'Load castor:using-superpowers-extra now.\n'
+    assert_quiet_run "using-superpowers: the -extra twin stages with no output"
+    assert_src_unmodified "using-superpowers: the source tree is left untouched for the twin" "$before" "$src"
+}
+
+# Control for the leading lookbehind (?<![a-z0-9-]): a longer name that merely
+# ends in using-superpowers is not the old skill name, and with no superpowers:
+# prefix the generic rule leaves it alone, so it must come through unchanged.
+# Without the lookbehind the bare rule would rewrite it to pre-using-castor.
+# This passes today; it guards against a later edit that drops or loosens it.
+test_stage_scenarios_name_ending_in_using_superpowers_is_left_unchanged() {
+    local src dst before
+
+    src="$(make_src using-lookbehind)"
+    dst="$TEST_ROOT/using-lookbehind/dst"
+    before="$TEST_ROOT/using-lookbehind/before"
+    mkdir -p "$src/scen"
+    printf 'a pre-using-superpowers x\nx-using-superpowers\nabusing-superpowers\n' \
+        > "$src/scen/story.md"
+    cp -R "$src" "$before"
+    run_stage_split "$src" "$dst"
+
+    assert_staged_unchanged \
+        "using-superpowers: names ending in using-superpowers (pre-, x-, ab prefix) are left unchanged" \
+        "$src/scen/story.md" "$dst/scen/story.md"
+    assert_quiet_run "using-superpowers: the lookbehind twin stages with no output"
+    assert_src_unmodified "using-superpowers: the source tree is left untouched for the lookbehind twin" "$before" "$src"
+}
+
 test_stage_scenarios_no_matching_files_exits_1
+test_stage_scenarios_prefixed_using_superpowers_becomes_castor_using_castor
+test_stage_scenarios_name_ending_in_using_superpowers_is_left_unchanged
+test_stage_scenarios_bare_using_superpowers_words_become_using_castor
+test_stage_scenarios_using_superpowers_extra_twin_takes_generic_rule
 test_stage_scenarios_leftover_superpowers_warns
 test_stage_scenarios_leftover_in_manifest_json_warns
 test_stage_scenarios_clean_rewrite_emits_no_warning

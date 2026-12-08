@@ -323,7 +323,7 @@ else
     echo "    actual line 2:   $header_line"
 fi
 
-# An unreadable using-superpowers skill must be reported on stderr and in the
+# An unreadable using-castor skill must be reported on stderr and in the
 # injected context, not injected as instruction-looking text. Why: the old
 # fallback put "Error reading using-superpowers skill" into the model's context
 # as if it were instructions while stderr stayed empty, so the session started
@@ -332,10 +332,10 @@ fi
 # skill it reads is a complete plugin root for this test.
 unreadable_root="$TEST_ROOT/unreadable-skill/plugin"
 unreadable_home="$(make_home unreadable-skill)"
-unreadable_skill="$unreadable_root/skills/using-superpowers/SKILL.md"
-mkdir -p "$unreadable_root/skills/using-superpowers"
+unreadable_skill="$unreadable_root/skills/using-castor/SKILL.md"
+mkdir -p "$unreadable_root/skills/using-castor"
 cp -R "$REPO_ROOT/hooks" "$unreadable_root/hooks"
-cp "$REPO_ROOT/skills/using-superpowers/SKILL.md" "$unreadable_skill"
+cp "$REPO_ROOT/skills/using-castor/SKILL.md" "$unreadable_skill"
 
 run_copied_hook() {
     # Sets hook_rc, hook_stdout, hook_stderr for the copied plugin.
@@ -371,7 +371,9 @@ else
     unreadable_problems=()
     [[ "$hook_rc" -eq 0 ]] || unreadable_problems+=("exit code was $hook_rc, expected 0")
     [[ "$hook_stderr" == *"cannot read"* ]] || unreadable_problems+=("stderr lacks 'cannot read': [$hook_stderr]")
+    [[ "$hook_stderr" == *"skills/using-castor/SKILL.md"* ]] || unreadable_problems+=("stderr lacks 'skills/using-castor/SKILL.md': [$hook_stderr]")
     [[ "$unreadable_context" == *"failed to load"* ]] || unreadable_problems+=("additionalContext lacks 'failed to load'")
+    [[ "$unreadable_context" == *"using-castor skill failed to load"* ]] || unreadable_problems+=("additionalContext lacks the using-castor fallback message")
     [[ "$unreadable_context" == *"$unreadable_skill"* ]] || unreadable_problems+=("additionalContext lacks the skill path $unreadable_skill")
     [[ "$unreadable_context" != *"Error reading using-superpowers skill"* ]] || unreadable_problems+=("additionalContext still contains 'Error reading using-superpowers skill'")
     if [[ "${#unreadable_problems[@]}" -eq 0 ]]; then

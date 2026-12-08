@@ -15,14 +15,14 @@ case "$0" in
 esac
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Read using-superpowers content via bash's builtin $(< file) instead of
+# Read using-castor content via bash's builtin $(< file) instead of
 # cat, for the same PATH-independence reason.
-skill_md="${PLUGIN_ROOT}/skills/using-superpowers/SKILL.md"
+skill_md="${PLUGIN_ROOT}/skills/using-castor/SKILL.md"
 if [ -r "$skill_md" ]; then
-  using_superpowers_content="$(<"$skill_md")"
+  using_castor_content="$(<"$skill_md")"
 else
   echo "castor session-start: cannot read $skill_md" >&2
-  using_superpowers_content="(castor: the using-superpowers skill failed to load from $skill_md; skills are still available through the Skill tool)"
+  using_castor_content="(castor: the using-castor skill failed to load from $skill_md; skills are still available through the Skill tool)"
 fi
 
 # Escape string for JSON embedding using bash parameter substitution.
@@ -38,8 +38,8 @@ escape_for_json() {
     printf '%s' "$s"
 }
 
-using_superpowers_escaped=$(escape_for_json "$using_superpowers_content")
-session_context="<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\nSkill references written as superpowers:<name> mean castor:<name>.\n\nBefore any code change (a feature, a fix, or a refactor), invoke castor:implement-feature first. It sizes the task and routes it.\n\n**Below is the full content of your 'superpowers:using-superpowers' skill - your introduction to using skills. For all other skills, use the 'Skill' tool:**\n\n${using_superpowers_escaped}\n</EXTREMELY_IMPORTANT>"
+using_castor_escaped=$(escape_for_json "$using_castor_content")
+session_context="<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\nSkill references written as superpowers:<name> mean castor:<name>.\n\nBefore any code change (a feature, a fix, or a refactor), invoke castor:implement-feature first. It sizes the task and routes it.\n\n**Below is the full content of your 'castor:using-castor' skill - your introduction to using skills. For all other skills, use the 'Skill' tool:**\n\n${using_castor_escaped}\n</EXTREMELY_IMPORTANT>"
 
 # Output context injection as JSON.
 # Claude Code hooks expect hookSpecificOutput.additionalContext (nested).

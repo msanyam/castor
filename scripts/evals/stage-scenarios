@@ -5,8 +5,17 @@
 # Usage:
 #   scripts/evals/stage-scenarios <src> <dst>
 #
-# Rewrites superpowers:<skill> to castor:<skill> in checks.sh,
-# checks-manifest.json and story.md directly inside each scenario dir of <dst>.
+# In checks.sh, checks-manifest.json and story.md directly inside each scenario
+# dir of <dst>, applies two rewrites in this order:
+#   1. the bare name using-superpowers becomes using-castor. The skill was
+#      renamed, so a scenario that names it (superpowers:using-superpowers, or
+#      "the using-superpowers references/ directory") would otherwise load or
+#      grade a skill that no longer exists and fail for a reason unrelated to
+#      castor. The lookarounds, not \b, keep longer names such as
+#      using-superpowers-extra intact: "-" is a non-word character, so \b would
+#      match inside them.
+#   2. superpowers:<skill> becomes castor:<skill>. Rule 1 runs first, so
+#      superpowers:using-superpowers ends as castor:using-castor.
 # <src> is never modified.
 set -euo pipefail
 
@@ -30,7 +39,9 @@ cp -R "$src"/. "$dst"/
 n=0
 for f in "$dst"/*/checks.sh "$dst"/*/checks-manifest.json "$dst"/*/story.md; do
   [[ -f "$f" ]] || continue
-  perl -pi -e 's/superpowers:([a-z0-9][a-z0-9-]*)/castor:$1/g' "$f"
+  perl -pi \
+    -e 's/(?<![a-z0-9-])using-superpowers(?![a-z0-9-])/using-castor/g;' \
+    -e 's/superpowers:([a-z0-9][a-z0-9-]*)/castor:$1/g' "$f"
   n=$((n + 1))
 done
 [[ "$n" -gt 0 ]] || {

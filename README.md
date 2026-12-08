@@ -28,7 +28,7 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `castor:using-git-worktrees` | Feature work that needs isolation from the current workspace. |
 | `castor:finishing-a-development-branch` | Implementation is done and tests pass; decide how to integrate. |
 | `castor:writing-skills` | Creating or editing skills. |
-| `castor:using-superpowers` | The bootstrap that teaches the session to find and use skills. |
+| `castor:using-castor` | The bootstrap that teaches the session to find and use skills. |
 | `castor:castor-init` | A repo has no `.claude/castor.yaml` yet, or you want to create or regenerate it. |
 | `castor:commit` | Commit changes only; it does not push or open a PR. |
 | `castor:share-pr` | The work is done and you want a pull request opened or refreshed for the current branch; it does not commit. |
