@@ -1,0 +1,5 @@
+{"ts":"2026-12-01T10:20:00Z","branch":"feat/x","event":"commit","oid":"0123456"}
+{"ts":"2026-12-01T10:10:00Z","branch":"feat/x","event":"gate","gate":"spec","item":"D6 ledger path","decision":"maybe"}
+{"ts":"2026-12-01T10:00:00Z","branch":"feat/x","event":"writer_done","agent":"code-writer","task":"T1","gaps":"none","deviations":[]}
+{"ts":"2026-12-01T10:05:00Z","branch":"feat/x","event":"fix_sent","agent":"code-writer","task":"T1","rule":"lld.tree-owner","source":"reviewer","file":"src/a.sh","why":""}
+{"branch":"feat/x","event":"commit","oid":"0123456789abcdef0123456789abcdef01234567"}

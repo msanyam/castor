@@ -1,0 +1,128 @@
+---
+name: share-pr
+description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit.
+---
+
+# share-pr
+
+One skill for pull requests. It creates a draft PR when the branch has none, and updates the PR when it has one. It never commits: commits come from `castor:commit`.
+
+Prefer this skill when the work is done and the human wants a PR. `finishing-a-development-branch` stays the route when the human wants to choose between merge, keep or discard. Why: the `triggering-finishing-a-development-branch` sentinel must still route there.
+
+**Not done until `gh pr create` or `gh pr edit` has run and succeeded.** If `gh` fails, report its error and stop. Why: the source skill found that writing the design text has zero effect on the PR by itself.
+
+## 1. Preconditions
+
+Run in parallel:
+
+```bash
+git branch --show-current
+git status --porcelain
+${CLAUDE_PLUGIN_ROOT}/shared/base-branch
+```
+
+- **Base.** Use the branch name `shared/base-branch` printed. On a non-zero exit, show its stderr, tell the human to set `base_branch` in `.claude/castor.yaml` or run `git remote set-head origin -a`, then ask which branch the PR targets. Why: a guessed base opens a PR against the wrong branch. Why: the script's own "pass a base explicitly" advice is unusable in a skill that takes no argument.
+- **Stop on the base branch.** If the current branch is the base, stop and ask for a feature branch.
+- **Stop on a dirty tree.** Tell the human to run `castor:commit` first.
+- **Stop when nothing is ahead.** Run `git rev-parse --verify origin/<base>` first. On a non-zero exit, stop and show its stderr: the base was never fetched. Then run `git rev-list --count origin/<base>..HEAD` and stop only when it prints 0. Why: git's error on a missing ref leaves stdout empty, which reads as "nothing ahead".
+
+## 2. Detect an existing PR and choose the path
+
+```bash
+gh pr view --json number,title,body,state,url,baseRefName,headRefOid
+```
+
+- **A non-zero exit.** If stderr contains `no pull requests found`, there is no PR: **create**. Any other non-zero exit: stop and show gh's stderr. Why: an auth or network failure read as "no PR" opens a duplicate PR.
+- No PR, or a CLOSED or MERGED one: **create**. Why: the source skill found a closed or merged PR is not usable for the branch.
+- An OPEN PR: **update**. Keep its `baseRefName` as the base, and record `headRefOid` now as `prev`, before any push. Why: after the push the remote head is the local head, so a range from it is empty and the body would never update.
+
+For an update, pick the path now:
+
+- **Incremental**, the default, when the body holds all of `## Summary`, `## Problem`, `## Goals`, `## Architecture`, `## LLD` and `## Test plan`, and `prev` is an ancestor of `HEAD` (`git merge-base --is-ancestor <prev> HEAD`). Why: the source skill found that rebuilding the body from the full history on every update costs the whole diff read and adds nothing the body lacks.
+- **Full refresh** when a section is missing, `prev` is not an ancestor (the branch was rewritten), the body looks unrelated to the branch, or the human asks for a rewrite. Why: a PR opened before the LLD existed would otherwise never get one.
+
+## 3. Push, and write the body parts, together
+
+Issue these in one message. Why: the push is the slowest call, and the writers only need the diff, so they run during it.
+
+1. **Push** in the background: `git push -u origin HEAD`.
+2. **Create and full refresh only:**
+   - `Agent castor:lld-writer "mode=map range=origin/<base>...HEAD"`
+   - `Agent castor:hld-writer "mode=map range=origin/<base>...HEAD"`
+
+   Give each writer only its first prompt line. Why: map mode reads the diff itself.
+
+   On the incremental path launch neither writer. Why: the incremental path amends the existing body directly.
+
+Then wait for everything launched.
+
+- **The push failed.** Stop and report it. Do not call `gh`. Why: the branch is not on the remote, so `gh` would describe the wrong commits.
+- **The push was rejected as non-fast-forward.** Report it and stop. Never force-push.
+- **A hook rejected the push.** Read every failure before fixing any. Land the fix as a new commit through `castor:commit`, then run this skill again. Why: each retry restarts the hook suite from the first hook.
+- **A writer returned BLOCKED, NEEDS_CONTEXT or nothing.** Put `## <Section>: not generated (<writer> failed)` in its place in the body. Do not write that section yourself.
+
+## 4. Create
+
+1. Write the title. Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow its format, applied to the branch as a whole. Reuse the commit subject when the branch has one commit.
+2. Write the body (see Body).
+3. Open it as a draft, directly, without asking for confirmation. A draft unless the human asked for ready for review; then omit `--draft`.
+
+```bash
+gh pr create --draft --base <base> --title "$(cat <title-file>)" --body-file <body-file>
+```
+
+4. Print the PR URL.
+
+## 5. Update
+
+- **Incremental.** Read `git log --oneline <prev>..HEAD` and `git diff <prev>..HEAD`. Amend the existing body to fold those commits in. Edit only the parts they touched, and keep every section the human wrote.
+- **Full refresh.** Replace the whole body from the writers' output, and keep any section the human added.
+
+Keep the title unless the new commits changed the PR's scope enough to make it wrong. Do not change the draft or ready state.
+
+```bash
+gh pr edit <number> --title "$(cat <title-file>)" --body-file <body-file>
+```
+
+Print the PR URL and say the PR was updated.
+
+## Body
+
+Run `mktemp` twice, for a body file and a title file, then write each into its file with the Write tool. Pass them with `--body-file` and `--title "$(cat <title-file>)"`. Remove both files after `gh` returns, success or not. Never put the body or the title in a shell argument. Why: the body holds backticks, `$` and code fences from the LLD, and the title comes from commit and diff text, so shell interpolation corrupts them, or runs that text as commands.
+
+Sections, in this order:
+
+```markdown
+## Summary
+
+<one or two sentences: what this PR does and why>
+
+## Problem
+
+<hld-writer's Problem, verbatim>
+
+## Goals
+
+<hld-writer's Goals, verbatim>
+
+## Architecture
+
+<hld-writer's Architecture, verbatim>
+
+## LLD
+
+<lld-writer's LLD, verbatim>
+
+## Test plan
+
+- [ ] <manual steps a reviewer can do to confirm the behavior>
+```
+
+- **Copy the writers' text as they wrote it.** Do not paraphrase or shorten it. Why: reviewers get the picture first, then the shape of the code.
+- **Test plan is manual steps only.** Do not list automated checks or their results. Why: CI and hooks already ran them, so restating them is noise.
+- **No AI attribution** in the title or the body.
+- **If the body passes 65,536 characters**, trim the LLD, not the HLD. Drop its Contracts first, then shrink each call-stack tree to its entry line, and add one line under `## LLD` naming what was dropped. Why: the host rejects a longer body, and a silent trim reads as a complete LLD.
+
+## Reporting
+
+Report the PR URL, whether it was created or updated, and any section marked not generated. If the diff covers unrelated concerns, flag it instead of bundling it into one description.

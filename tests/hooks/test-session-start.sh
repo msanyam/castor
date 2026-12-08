@@ -10,7 +10,11 @@ FAILURES=0
 TEST_ROOT="$(mktemp -d)"
 
 cleanup() {
-    rm -rf "$TEST_ROOT"
+    # The unreadable-skill test leaves a chmod 000 file behind if it aborts, and
+    # a guard may block removal. Restore perms and tolerate failure so cleanup
+    # never changes the exit status.
+    chmod -R u+rwX "$TEST_ROOT" 2>/dev/null || true
+    rm -rf "$TEST_ROOT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -89,28 +93,6 @@ if (shape === "nested") {
     fail(`unexpected hookEventName: ${hookOutput.hookEventName}`);
   }
   context = hookOutput.additionalContext;
-} else if (shape === "cursor") {
-  if (hasOwn(payload, "hookSpecificOutput")) {
-    fail("cursor output included hookSpecificOutput");
-  }
-  if (!hasOwn(payload, "additional_context")) {
-    fail("cursor output missing additional_context");
-  }
-  if (hasOwn(payload, "additionalContext")) {
-    fail("cursor output included additionalContext");
-  }
-  context = payload.additional_context;
-} else if (shape === "sdk") {
-  if (hasOwn(payload, "hookSpecificOutput")) {
-    fail("sdk output included hookSpecificOutput");
-  }
-  if (!hasOwn(payload, "additionalContext")) {
-    fail("sdk output missing additionalContext");
-  }
-  if (hasOwn(payload, "additional_context")) {
-    fail("sdk output included additional_context");
-  }
-  context = payload.additionalContext;
 } else {
   fail(`unknown expected shape: ${shape}`);
 }
@@ -174,6 +156,28 @@ assert_command_output \
     CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
     bash "$HOOK_UNDER_TEST"
 
+# Upstream skill text says superpowers:<name>; the hook must tell the agent
+# those references resolve to castor's skills.
+alias_home="$(make_home superpowers-alias)"
+assert_command_output \
+    "SessionStart maps superpowers: skill references to castor:" \
+    "nested" \
+    $'You have superpowers.\n\nSkill references written as superpowers:<name> mean castor:<name>.' \
+    "" \
+    "$alias_home" \
+    CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
+    bash "$HOOK_UNDER_TEST"
+
+route_home="$(make_home implement-feature-route)"
+assert_command_output \
+    "SessionStart routes code changes to castor:implement-feature" \
+    "nested" \
+    $'Skill references written as superpowers:<name> mean castor:<name>.\n\nBefore any code change (a feature, a fix, or a refactor), invoke castor:implement-feature first. It sizes the task and routes it.' \
+    "" \
+    "$route_home" \
+    CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
+    bash "$HOOK_UNDER_TEST"
+
 wrapper_home="$(make_home run-hook-wrapper)"
 assert_command_output \
     "run-hook.cmd wrapper dispatches to the named session-start script" \
@@ -184,25 +188,16 @@ assert_command_output \
     CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
     bash "$WRAPPER_UNDER_TEST" session-start
 
-cursor_home="$(make_home cursor)"
+# Other hosts' env vars must not change the shape. Why: castor ships for Claude
+# Code only, so the non-Claude output branches were cut (spec §4.11).
+cursor_home="$(make_home cursor-env)"
 assert_command_output \
-    "Cursor emits top-level additional_context only" \
-    "cursor" \
+    "CURSOR_PLUGIN_ROOT set still emits Claude-shaped nested additionalContext" \
+    "nested" \
     "" \
     "" \
     "$cursor_home" \
     CURSOR_PLUGIN_ROOT="$REPO_ROOT" \
-    CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
-    bash "$HOOK_UNDER_TEST"
-
-copilot_home="$(make_home copilot-cli)"
-assert_command_output \
-    "Copilot CLI emits top-level additionalContext only" \
-    "sdk" \
-    "" \
-    "" \
-    "$copilot_home" \
-    COPILOT_CLI=1 \
     CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
     bash "$HOOK_UNDER_TEST"
 
@@ -316,6 +311,79 @@ if [[ -f "$cat_marker" ]]; then
 else
     fail "session-start pipes its JSON through cat when cat is on PATH"
 fi
+
+# The hook's header must name castor, not the upstream plugin.
+header_line="$(sed -n 2p "$HOOK_UNDER_TEST")"
+expected_header='# SessionStart hook for the castor plugin (adapted from superpowers)'
+if [[ "$header_line" == "$expected_header" ]]; then
+    pass "session-start header names the castor plugin"
+else
+    fail "session-start header names the castor plugin"
+    echo "    expected line 2: $expected_header"
+    echo "    actual line 2:   $header_line"
+fi
+
+# An unreadable using-castor skill must be reported on stderr and in the
+# injected context, not injected as instruction-looking text. Why: the old
+# fallback put "Error reading using-superpowers skill" into the model's context
+# as if it were instructions while stderr stayed empty, so the session started
+# without its skill and nobody was told.
+# The hook resolves its plugin root from $0, so a copy of hooks/ plus the one
+# skill it reads is a complete plugin root for this test.
+unreadable_root="$TEST_ROOT/unreadable-skill/plugin"
+unreadable_home="$(make_home unreadable-skill)"
+unreadable_skill="$unreadable_root/skills/using-castor/SKILL.md"
+mkdir -p "$unreadable_root/skills/using-castor"
+cp -R "$REPO_ROOT/hooks" "$unreadable_root/hooks"
+cp "$REPO_ROOT/skills/using-castor/SKILL.md" "$unreadable_skill"
+
+run_copied_hook() {
+    # Sets hook_rc, hook_stdout, hook_stderr for the copied plugin.
+    local errfile="$TEST_ROOT/unreadable-skill/stderr"
+    hook_rc=0
+    hook_stdout="$(env -i PATH="${PATH:-}" HOME="$unreadable_home" \
+        CLAUDE_PLUGIN_ROOT="$unreadable_root" \
+        bash "$unreadable_root/hooks/session-start" 2>"$errfile")" || hook_rc=$?
+    hook_stderr="$(<"$errfile")"
+}
+
+# Positive twin: readable skill gives its content and a silent stderr.
+skill_first_line="$(sed -n 1p "$unreadable_skill")"
+run_copied_hook
+twin_context="$(printf '%s' "$hook_stdout" | jq -r '.hookSpecificOutput.additionalContext' 2>/dev/null || true)"
+if [[ "$hook_rc" -eq 0 && -z "$hook_stderr" && -n "$skill_first_line" \
+    && "$twin_context" == *"$skill_first_line"* \
+    && "$twin_context" != *"failed to load"* \
+    && "$twin_context" != *"Error reading using-superpowers skill"* ]]; then
+    pass "session-start with readable skill injects its content and writes nothing to stderr"
+else
+    fail "session-start with readable skill injects its content and writes nothing to stderr"
+    echo "    rc=$hook_rc stderr=[$hook_stderr]"
+    echo "    expected context to contain skill line: $skill_first_line"
+fi
+
+chmod 000 "$unreadable_skill"
+if [[ "$(id -u)" -eq 0 ]] || [[ -r "$unreadable_skill" ]]; then
+    echo "  [SKIP] session-start with unreadable skill (chmod 000 does not block reads here: running as root or on a filesystem that ignores modes)"
+else
+    run_copied_hook
+    unreadable_context="$(printf '%s' "$hook_stdout" | jq -r '.hookSpecificOutput.additionalContext' 2>/dev/null || true)"
+    unreadable_problems=()
+    [[ "$hook_rc" -eq 0 ]] || unreadable_problems+=("exit code was $hook_rc, expected 0")
+    [[ "$hook_stderr" == *"cannot read"* ]] || unreadable_problems+=("stderr lacks 'cannot read': [$hook_stderr]")
+    [[ "$hook_stderr" == *"skills/using-castor/SKILL.md"* ]] || unreadable_problems+=("stderr lacks 'skills/using-castor/SKILL.md': [$hook_stderr]")
+    [[ "$unreadable_context" == *"failed to load"* ]] || unreadable_problems+=("additionalContext lacks 'failed to load'")
+    [[ "$unreadable_context" == *"using-castor skill failed to load"* ]] || unreadable_problems+=("additionalContext lacks the using-castor fallback message")
+    [[ "$unreadable_context" == *"$unreadable_skill"* ]] || unreadable_problems+=("additionalContext lacks the skill path $unreadable_skill")
+    [[ "$unreadable_context" != *"Error reading using-superpowers skill"* ]] || unreadable_problems+=("additionalContext still contains 'Error reading using-superpowers skill'")
+    if [[ "${#unreadable_problems[@]}" -eq 0 ]]; then
+        pass "session-start with unreadable skill warns on stderr and reports the load failure in context"
+    else
+        fail "session-start with unreadable skill warns on stderr and reports the load failure in context"
+        printf '    %s\n' "${unreadable_problems[@]}"
+    fi
+fi
+chmod 644 "$unreadable_skill" 2>/dev/null || true
 
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "STATUS: FAILED ($FAILURES failure(s))"
