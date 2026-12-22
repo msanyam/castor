@@ -12,10 +12,10 @@ Makes one well-formed commit after the repo's own checks pass. It never pushes a
 ## Steps
 
 1. **Verify first.** Run `${CLAUDE_PLUGIN_ROOT}/shared/castor-config list verify` as its own command. On a non-zero exit, stop and report its stderr. Why: a malformed manifest would otherwise silently skip the repo's configured verify gate and the commit would go ahead. Only empty output with exit 0 means no verify list. Run each line it printed. If there is no list, use the test, lint and type-check commands in the repo's `CLAUDE.md`. If both are empty, say so and continue. Any failure stops here: report it, do not commit. Why: the green gate before ship (spec §4.7).
-2. **Recon in one call**, before staging. Set `w` to the `path` value, or `.` when none, and run git with `-C "$w"`. Git lists untracked paths relative to the worktree, so the loop reads them as `$w/$f`:
+2. **Recon in one call**, before staging. When a `path` was given, begin the call with `worktree='<path>'`, substituting the value. The block sets `w` to it, or to `.` when none, and runs git with `-C "$w"`. Why: the shell variable must not be `path`, which zsh ties to `PATH`. Git lists untracked paths relative to the worktree, so the loop reads them as `$w/$f`:
 
    ```bash
-   w=${path:-.}
+   w=${worktree:-.}
    git -C "$w" rev-parse --abbrev-ref HEAD
    git -C "$w" status --porcelain
    git -C "$w" diff HEAD --stat

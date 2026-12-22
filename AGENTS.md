@@ -30,7 +30,7 @@ git fetch superpowers
 git merge superpowers/main
 ```
 
-Upstream files castor edits in place: hooks/session-start, skills/brainstorming/SKILL.md, skills/brainstorming/scripts/server.cjs, skills/requesting-code-review/SKILL.md, skills/using-castor/SKILL.md (the directory was renamed from skills/using-superpowers with `git mv`, so upstream merges follow the rename), skills/writing-plans/SKILL.md, skills/writing-skills/SKILL.md, skills/subagent-driven-development/SKILL.md, tests/brainstorm-server/branding.test.js, tests/hooks/test-session-start.sh, tests/claude-code/run-skill-tests.sh, skills/diagnose-castor/**, tests/diagnose-castor/**, `.github/ISSUE_TEMPLATE/diagnosis_report.md`, `.gitignore`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, README.md, AGENTS.md.
+Upstream files castor edits in place: hooks/session-start, skills/brainstorming/SKILL.md, skills/brainstorming/scripts/server.cjs, skills/requesting-code-review/SKILL.md, skills/using-castor/SKILL.md (the directory was renamed from skills/using-superpowers with `git mv`, so upstream merges follow the rename), skills/writing-plans/SKILL.md, skills/writing-skills/SKILL.md, skills/subagent-driven-development/SKILL.md, skills/using-git-worktrees/SKILL.md, tests/brainstorm-server/branding.test.js, tests/hooks/test-session-start.sh, tests/claude-code/run-skill-tests.sh, skills/diagnose-castor/**, tests/diagnose-castor/**, `.github/ISSUE_TEMPLATE/diagnosis_report.md`, `.gitignore`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, README.md, AGENTS.md.
 
 Conflict rules:
 
