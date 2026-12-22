@@ -737,6 +737,24 @@ else
   fail "commit-message.md says a PR title's emoji follows the PR's main purpose"
 fi
 
+# --- commit: the message file is written first, and a failed write stops ------
+# Why: the Write tool refuses a file it has not read, so a file mktemp creates
+# up front makes the write fail; a trial then ran `git commit` anyway, and
+# commit-and-share-pr would push whatever that commit held.
+COMMIT_SKILL="$REPO_ROOT/skills/commit/SKILL.md"
+if [ -f "$COMMIT_SKILL" ] \
+    && line_has_all "$COMMIT_SKILL" 'Commit from a file' '`mktemp -d`' '<dir>/message'; then
+  pass "commit writes its message to a new file inside a mktemp -d directory"
+else
+  fail "commit writes its message to a new file inside a mktemp -d directory"
+fi
+if [ -f "$COMMIT_SKILL" ] \
+    && line_has_all "$COMMIT_SKILL" 'If the Write fails' 'do not run `git commit`' 'Why:'; then
+  pass "commit does not run git commit when writing the message fails"
+else
+  fail "commit does not run git commit when writing the message fails"
+fi
+
 # --- absence checks: every path the Phase 7 cut deletes stays deleted ----
 # docs/castor/specs/2026-12-01-phases-4-7.md `### 4.11 Phase 7 keep/delete` marks each of these delete.
 for rel in \
