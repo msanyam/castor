@@ -6,7 +6,7 @@
 #   scripts/evals/stage-scenarios <src> <dst>
 #
 # In checks.sh, checks-manifest.json and story.md directly inside each scenario
-# dir of <dst>, applies two rewrites in this order:
+# dir of <dst>, applies these rewrites in order:
 #   1. the bare name using-superpowers becomes using-castor. The skill was
 #      renamed, so a scenario that names it (superpowers:using-superpowers, or
 #      "the using-superpowers references/ directory") would otherwise load or
@@ -16,6 +16,11 @@
 #      match inside them.
 #   2. superpowers:<skill> becomes castor:<skill>. Rule 1 runs first, so
 #      superpowers:using-superpowers ends as castor:using-castor.
+#   3. docs/superpowers becomes docs/castor, but only in a scenario whose
+#      checks.sh names docs/superpowers inside post(). Such a scenario checks
+#      where castor writes. The others plant files in docs/superpowers with
+#      helpers this script does not rewrite, so changing only their checks would
+#      point them at a folder that does not exist.
 # <src> is never modified.
 set -euo pipefail
 
@@ -48,6 +53,15 @@ done
   echo "error: no checks.sh, checks-manifest.json or story.md under $dst/*/" >&2
   exit 1
 }
+
+for checks in "$dst"/*/checks.sh; do
+  [[ -f "$checks" ]] || continue
+  awk '/^post\(\)/ { p = 1 } p && /docs\/superpowers/ { found = 1 } END { exit !found }' "$checks" || continue
+  for f in "$checks" "${checks%/*}/checks-manifest.json" "${checks%/*}/story.md"; do
+    [[ -f "$f" ]] || continue
+    perl -pi -e 's{docs/superpowers(?![A-Za-z0-9_-])}{docs/castor}g' "$f"
+  done
+done
 
 # grep exits 2 when a glob matched nothing, so its status is ignored; only its hits matter.
 while IFS= read -r f; do
