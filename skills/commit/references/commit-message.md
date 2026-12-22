@@ -4,13 +4,22 @@ Read by `castor:commit` for commit messages and by `castor:share-pr` for PR titl
 
 ## Precedence
 
-Take the first source that gives a format:
+The format is gitmoji unless the repo's written rules say otherwise. Take the first that applies:
 
-1. The repo's `CLAUDE.md`, or `.claude/castor/commit.md`, when it states a commit format.
-2. Inference from the repo's own history: `git log -20 --format=%s`. Use the style most of the 20 subjects share; ignore merge and revert subjects.
-3. Gitmoji, in the format below.
+1. Written rules that state a commit format: a commit-lint config, `.claude/castor/commit.md`, `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`. When two disagree, the earlier in this list wins. Why: a hook rejects what breaks a lint config, and `commit.md` is written for castor.
+2. Gitmoji, in the format below.
 
-Why: a repo's own convention wins because its history and tooling already depend on it. Gitmoji is castor's default when a repo has none.
+Find the written rules with this command (`git -C <path>` when a path was given), and read every file it prints before choosing. Why: a rules file left unread is silently overridden.
+
+```bash
+r=$(git rev-parse --show-toplevel)
+find "$r" -maxdepth 3 \( -name .git -o -name node_modules \) -prune -o \( -name CLAUDE.md -o -name AGENTS.md -o -name 'CONTRIBUTING*' -o -name commit.md -o -name '*commitlint*' -o -name commit-msg -o -name .gitlint -o -name .czrc -o -name '.cz.*' \) -print
+grep -lE 'commitlint|commitizen|gitlint|conventional-pre-commit' "$r/package.json" "$r/pyproject.toml" "$r/.pre-commit-config.yaml" 2>/dev/null || true
+```
+
+A rule that only limits the subject, such as its length, applies on top of gitmoji and does not replace it.
+
+Past commits never decide. `git log -20 --format=%s` only fills in what the format leaves open, such as which `[module]` names the repo uses; it never changes the format. Why: history records habit, not a decision, and a repo that wants another format writes it down.
 
 ## Gitmoji: `[module] :<shortcode>: description`
 
@@ -43,7 +52,7 @@ A PR title takes the emoji of the PR's main purpose, the reason the branch exist
 
 ## Conventional Commits
 
-Use this only when precedence step 1 or 2 gives it.
+Use this only when a written rule asks for it (precedence 1).
 
 ```
 type: description

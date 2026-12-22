@@ -63,7 +63,7 @@ Then wait for everything launched.
 
 ## 4. Create
 
-1. Write the title. Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow its format, applied to the branch as a whole. Reuse the commit subject when the branch has one commit. Otherwise, for the gitmoji format, Read all of `${CLAUDE_PLUGIN_ROOT}/shared/gitmoji.md` before picking the emoji.
+1. Write the title. Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow its format, applied to the branch as a whole. Run its written-rules search as its own command before choosing the format. Why: a trial read that file and never searched, so a rule in `CONTRIBUTING.md` would have been missed. Reuse the commit subject when the branch has one commit and the subject is already in that format. Otherwise, for the gitmoji format, Read all of `${CLAUDE_PLUGIN_ROOT}/shared/gitmoji.md` before picking the emoji.
 2. Write the body (see Body).
 3. Open it as a draft, directly, without asking for confirmation. A draft unless the human asked for ready for review; then omit `--draft`.
 

@@ -675,6 +675,7 @@ fi
 GITMOJI="$REPO_ROOT/shared/gitmoji.md"
 GITMOJI_LICENSE="$REPO_ROOT/shared/gitmoji.LICENSE"
 MESSAGE_REF="$REPO_ROOT/skills/commit/references/commit-message.md"
+SHARE_SKILL_MD="$REPO_ROOT/skills/share-pr/SKILL.md"
 # Row: | `:code:` | emoji | meaning |
 GITMOJI_ROW_RE='^\| `:[a-z0-9_-]+:` \| [^|]+ \| [^|]+ \|$'
 # The count of the upstream list when it was copied. Why: a dropped row silently
@@ -721,14 +722,67 @@ else
   fail "every shortcode used in skills and README is in shared/gitmoji.md (unknown: $(printf '%s' "$unknown_codes" | tr '\n' ' '))"
 fi
 
-# A repo's own format still wins; gitmoji replaces only the fallback.
-if [ -f "$MESSAGE_REF" ] \
-    && grep -qE '^1\. .*\.claude/castor/commit\.md' "$MESSAGE_REF" \
-    && grep -qE '^2\. .*git log -20' "$MESSAGE_REF" \
-    && grep -qE '^3\. .*[Gg]itmoji' "$MESSAGE_REF"; then
-  pass "commit-message.md precedence: stated format, then history, then gitmoji"
+# A repo's written rules win; with none it is gitmoji, whatever past commits look
+# like. Why: history records habit, not a decision, so it must not switch gitmoji off.
+precedence="$(awk '/^## Precedence/{s=1; next} s && /^## /{exit} s' "$MESSAGE_REF" 2>/dev/null)"
+if printf '%s\n' "$precedence" | grep -qE '^1\. .*commit-lint.*\.claude/castor/commit\.md.*CLAUDE\.md.*AGENTS\.md.*CONTRIBUTING\.md' \
+    && printf '%s\n' "$precedence" | grep -qE '^2\. .*[Gg]itmoji' \
+    && ! printf '%s\n' "$precedence" | grep -qE '^[0-9]+\. .*git log'; then
+  pass "commit-message.md precedence: written rules, then gitmoji, never history"
 else
-  fail "commit-message.md precedence: stated format, then history, then gitmoji"
+  fail "commit-message.md precedence: written rules, then gitmoji, never history"
+fi
+if [ -f "$MESSAGE_REF" ] \
+    && section_line_has_all "$MESSAGE_REF" '## Precedence' 'git log' 'never changes the format' 'Why:'; then
+  pass "commit-message.md says history never changes the format"
+else
+  fail "commit-message.md says history never changes the format"
+fi
+
+# The command that finds written rules is run, not read. Why: a rules file it
+# misses is silently overridden by gitmoji.
+find_rules="$(printf '%s\n' "$precedence" | awk '/^```bash/{b=1; next} b && /^```/{exit} b')"
+rules_repo="$(mktemp -d)"
+git init -q "$rules_repo"
+mkdir -p "$rules_repo/.claude/castor" "$rules_repo/.github" "$rules_repo/.husky" \
+  "$rules_repo/sub" "$rules_repo/node_modules/dep"
+RULE_FILES=".claude/castor/commit.md CLAUDE.md AGENTS.md .github/CONTRIBUTING.md
+commitlint.config.js .commitlintrc.json .husky/commit-msg .gitlint .czrc"
+for f in $RULE_FILES; do : >"$rules_repo/$f"; done
+printf '{"commitlint": {}}\n' >"$rules_repo/package.json"
+printf 'repos: [conventional-pre-commit]\n' >"$rules_repo/.pre-commit-config.yaml"
+: >"$rules_repo/node_modules/dep/CONTRIBUTING.md"
+# Run from a subdirectory: rules live at the repo root, wherever the caller is.
+found="$(cd "$rules_repo/sub" && eval "$find_rules" 2>/dev/null)"
+missed=""
+for f in $RULE_FILES package.json .pre-commit-config.yaml; do
+  printf '%s\n' "$found" | grep -qE "/${f//./\\.}\$" || missed="$missed $f"
+done
+if [ -n "$find_rules" ] && [ -z "$missed" ]; then
+  pass "commit-message.md's command finds every written-rule file"
+else
+  fail "commit-message.md's command finds every written-rule file (missed:${missed:- no command})"
+fi
+if [ -n "$found" ] && ! printf '%s\n' "$found" | grep -q 'node_modules'; then
+  pass "commit-message.md's command skips dependencies"
+else
+  fail "commit-message.md's command skips dependencies"
+fi
+rm -rf "$rules_repo"
+# Each skill that writes a title names the search itself. Why: a trial read the
+# reference and went straight to the message without searching.
+for name in commit share-pr; do
+  if line_has_all "$REPO_ROOT/skills/$name/SKILL.md" 'commit-message.md' 'written-rules search' 'own command' 'Why:'; then
+    pass "skills/$name says to run the written-rules search"
+  else
+    fail "skills/$name says to run the written-rules search"
+  fi
+done
+if [ -f "$SHARE_SKILL_MD" ] \
+    && line_has_all "$SHARE_SKILL_MD" 'Reuse the commit subject' 'already in that format'; then
+  pass "share-pr reuses a lone commit's subject only when it is in the format"
+else
+  fail "share-pr reuses a lone commit's subject only when it is in the format"
 fi
 if [ -f "$MESSAGE_REF" ] \
     && section_line_has_all "$MESSAGE_REF" '## Choosing the emoji' 'PR title' 'main purpose'; then

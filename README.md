@@ -53,7 +53,7 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `work-manager` | Builds one slice of an approved plan: sizes it, runs the test-writer and writer pairs in parallel, reviews each task and returns a slice report. |
 | `agents-improver` | Turns human feedback on agent-written work into small, evidence-backed rule edits in a worktree; it never commits or pushes. |
 
-**Commit subjects and PR titles** follow [gitmoji](https://gitmoji.dev), for example `[client] :sparkles: add credit balance indicator to header`. A repo's own format wins: one stated in its `CLAUDE.md` or `.claude/castor/commit.md`, or else the style of its recent history. The rules are in [commit-message.md](skills/commit/references/commit-message.md) and the emoji list in [shared/gitmoji.md](shared/gitmoji.md).
+**Commit subjects and PR titles** follow [gitmoji](https://gitmoji.dev), for example `[client] :sparkles: add credit balance indicator to header`. A repo's written rules win: a commit-lint config, `.claude/castor/commit.md`, `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md` that states a format. Without one it is gitmoji, whatever past commits look like. The rules are in [commit-message.md](skills/commit/references/commit-message.md) and the emoji list in [shared/gitmoji.md](shared/gitmoji.md).
 
 **Diagnosis:** `/castor:diagnose-castor` explains why a castor session went wrong (repeated work, ignored plans, a skill that did not fire, cost) and can build a bug report for the maintainers.
 
