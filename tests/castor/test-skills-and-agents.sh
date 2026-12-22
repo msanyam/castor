@@ -14,10 +14,14 @@ LLD="$AGENTS_DIR/lld-reviewer.md"
 # lld-reviewer so lld-writer reads the same items.
 RUBRICS="shared/lld-rubric.md"
 
-SKILLS="implement-feature spec-review castor-init worktree code-review commit share-pr pr-review resolve-pr-comments improve-agents"
+SKILLS="implement-feature spec-review castor-init worktree code-review commit share-pr commit-and-share-pr pr-review resolve-pr-comments improve-agents"
 # Skills only the human invokes; each must set disable-model-invocation: true.
 # Why: D7, so a model never runs a skill that writes the manifest or creates worktrees on its own.
 USER_ONLY_SKILLS="castor-init worktree code-review pr-review improve-agents"
+# Skills Claude may also start itself when the user asks in plain words; none may
+# set disable-model-invocation. Why: commit-and-share-pr must be startable exactly
+# like the two skills it runs, or "commit and open a PR" never reaches it.
+MODEL_SKILLS="commit share-pr commit-and-share-pr"
 FIXTURE="$SCRIPT_DIR/fixtures/bad-plan.md"
 
 SKILL_BYTES_MAX=9216
@@ -36,7 +40,7 @@ ORCHESTRATORS="work-manager code-reviewer agents-improver"
 CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver"
 # Paths that must stay free of local paths and emails; absent paths are skipped.
 # Why: the repo is public.
-LEAK_PATHS="skills/implement-feature skills/spec-review skills/castor-init skills/worktree skills/code-review skills/pr-review skills/commit skills/share-pr skills/resolve-pr-comments skills/improve-agents agents shared docs/contract.md docs/migration.md tests/castor/fixtures"
+LEAK_PATHS="skills/implement-feature skills/spec-review skills/castor-init skills/worktree skills/code-review skills/pr-review skills/commit skills/share-pr skills/commit-and-share-pr skills/resolve-pr-comments skills/improve-agents agents shared docs/contract.md docs/migration.md tests/castor/fixtures"
 RUBRIC_RE='^- \*\*lld\.(tree|stack|sig|slice)-[a-z0-9-]+\*\* \((BLOCKER|WARNING|SUGGESTION)\)'
 LEAK_RE='/Users/|/home/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 
@@ -632,6 +636,193 @@ if [ -f "$IMPROVER" ] \
   pass "agents/agents-improver.md ## Return says a ## Status: return has none of the five headings"
 else
   fail "agents/agents-improver.md ## Return says a ## Status: return has none of the five headings"
+fi
+
+# --- model-invocable skills: no disable-model-invocation -------------------
+for name in $MODEL_SKILLS; do
+  skill_md="$REPO_ROOT/skills/$name/SKILL.md"
+  if [ -f "$skill_md" ] \
+      && ! frontmatter_of "$skill_md" | grep -q '^disable-model-invocation:'; then
+    pass "skills/$name does not set disable-model-invocation"
+  else
+    fail "skills/$name does not set disable-model-invocation"
+  fi
+done
+
+# --- commit-and-share-pr: invokes both skills, copies neither ---------------
+# Why: a copied step drifts from the skill that owns it, and a later fix to commit
+# or share-pr would silently not apply here.
+COMBO="$REPO_ROOT/skills/commit-and-share-pr/SKILL.md"
+commit_at="$(grep -nF 'Invoke `castor:commit`' "$COMBO" 2>/dev/null | head -1 | cut -d: -f1)"
+share_at="$(grep -nF 'Invoke `castor:share-pr`' "$COMBO" 2>/dev/null | head -1 | cut -d: -f1)"
+if [ -n "$commit_at" ] && [ -n "$share_at" ] && [ "$commit_at" -lt "$share_at" ]; then
+  pass "commit-and-share-pr invokes castor:commit, then castor:share-pr"
+else
+  fail "commit-and-share-pr invokes castor:commit, then castor:share-pr (lines: ${commit_at:-none}, ${share_at:-none})"
+fi
+if [ -f "$COMBO" ] && ! grep -qE 'git (-C [^ ]+ )?(add|commit|push)|gh pr (create|edit|merge|ready)' "$COMBO"; then
+  pass "commit-and-share-pr holds no commit, push or PR commands of its own"
+else
+  fail "commit-and-share-pr holds no commit, push or PR commands of its own"
+fi
+if [ -f "$COMBO" ] && line_has_all "$COMBO" 'Never merge' 'Why:'; then
+  pass "commit-and-share-pr says never to merge"
+else
+  fail "commit-and-share-pr says never to merge"
+fi
+
+# --- gitmoji: one offline list, credited, read by both skills ----------------
+GITMOJI="$REPO_ROOT/shared/gitmoji.md"
+GITMOJI_LICENSE="$REPO_ROOT/shared/gitmoji.LICENSE"
+MESSAGE_REF="$REPO_ROOT/skills/commit/references/commit-message.md"
+SHARE_SKILL_MD="$REPO_ROOT/skills/share-pr/SKILL.md"
+# Row: | `:code:` | emoji | meaning |
+GITMOJI_ROW_RE='^\| `:[a-z0-9_-]+:` \| [^|]+ \| [^|]+ \|$'
+# The count of the upstream list when it was copied. Why: a dropped row silently
+# removes a choice; a refresh from upstream updates this number on purpose.
+GITMOJI_COUNT_EXPECTED=75
+
+gitmoji_count="$(grep -cE "$GITMOJI_ROW_RE" "$GITMOJI" 2>/dev/null || true)"
+if [ "$gitmoji_count" = "$GITMOJI_COUNT_EXPECTED" ]; then
+  pass "shared/gitmoji.md has $GITMOJI_COUNT_EXPECTED emoji rows"
+else
+  fail "shared/gitmoji.md has $GITMOJI_COUNT_EXPECTED emoji rows (found ${gitmoji_count:-none})"
+fi
+known_codes="$(grep -E "$GITMOJI_ROW_RE" "$GITMOJI" 2>/dev/null | cut -d'`' -f2 | sort)"
+if [ -n "$known_codes" ] && [ -z "$(printf '%s\n' "$known_codes" | uniq -d)" ]; then
+  pass "shared/gitmoji.md codes are unique"
+else
+  fail "shared/gitmoji.md codes are unique"
+fi
+# MIT needs the copyright and permission notices to travel with the copy.
+if [ -f "$GITMOJI" ] && grep -qF 'https://gitmoji.dev' "$GITMOJI" && grep -qF 'gitmoji.LICENSE' "$GITMOJI" \
+    && grep -qF 'Carlos Cuesta' "$GITMOJI_LICENSE" 2>/dev/null \
+    && grep -qF 'Permission is hereby granted' "$GITMOJI_LICENSE" 2>/dev/null; then
+  pass "shared/gitmoji.md credits gitmoji and ships its MIT licence"
+else
+  fail "shared/gitmoji.md credits gitmoji and ships its MIT licence"
+fi
+for name in commit share-pr; do
+  if grep -qF '${CLAUDE_PLUGIN_ROOT}/shared/gitmoji.md' "$REPO_ROOT/skills/$name/SKILL.md"; then
+    pass "skills/$name reads shared/gitmoji.md"
+  else
+    fail "skills/$name reads shared/gitmoji.md"
+  fi
+done
+
+# Every shortcode written outside the list is one the list holds. Why: a second,
+# hand-kept list is how ':rocket:' came to mean performance here and deploy upstream.
+used_codes="$(grep -hoE ':[a-z0-9_+-]+:' "$MESSAGE_REF" "$REPO_ROOT"/skills/commit/SKILL.md \
+  "$REPO_ROOT"/skills/share-pr/SKILL.md "$REPO_ROOT"/skills/writing-plans/SKILL.md \
+  "$REPO_ROOT"/README.md 2>/dev/null | sort -u)"
+unknown_codes="$(printf '%s\n' "$used_codes" | grep -v '^$' | grep -vxF -f <(printf '%s\n' "$known_codes") || true)"
+if [ -n "$used_codes" ] && [ -n "$known_codes" ] && [ -z "$unknown_codes" ]; then
+  pass "every shortcode used in skills and README is in shared/gitmoji.md"
+else
+  fail "every shortcode used in skills and README is in shared/gitmoji.md (unknown: $(printf '%s' "$unknown_codes" | tr '\n' ' '))"
+fi
+
+# A repo's written rules win; with none it is gitmoji, whatever past commits look
+# like. Why: history records habit, not a decision, so it must not switch gitmoji off.
+precedence="$(awk '/^## Precedence/{s=1; next} s && /^## /{exit} s' "$MESSAGE_REF" 2>/dev/null)"
+if printf '%s\n' "$precedence" | grep -qE '^1\. .*commit-lint.*\.claude/castor/commit\.md.*CLAUDE\.md.*AGENTS\.md.*CONTRIBUTING\.md' \
+    && printf '%s\n' "$precedence" | grep -qE '^2\. .*[Gg]itmoji' \
+    && ! printf '%s\n' "$precedence" | grep -qE '^[0-9]+\. .*git log'; then
+  pass "commit-message.md precedence: written rules, then gitmoji, never history"
+else
+  fail "commit-message.md precedence: written rules, then gitmoji, never history"
+fi
+if [ -f "$MESSAGE_REF" ] \
+    && section_line_has_all "$MESSAGE_REF" '## Precedence' 'git log' 'never changes the format' 'Why:'; then
+  pass "commit-message.md says history never changes the format"
+else
+  fail "commit-message.md says history never changes the format"
+fi
+
+# The command that finds written rules is run, not read. Why: a rules file it
+# misses is silently overridden by gitmoji.
+find_rules="$(printf '%s\n' "$precedence" | awk '/^```bash/{b=1; next} b && /^```/{exit} b')"
+rules_repo="$(mktemp -d)"
+git init -q "$rules_repo"
+mkdir -p "$rules_repo/.claude/castor" "$rules_repo/.github" "$rules_repo/.husky" \
+  "$rules_repo/sub" "$rules_repo/node_modules/dep"
+RULE_FILES=".claude/castor/commit.md CLAUDE.md AGENTS.md .github/CONTRIBUTING.md
+commitlint.config.js .commitlintrc.json .husky/commit-msg .gitlint .czrc"
+for f in $RULE_FILES; do : >"$rules_repo/$f"; done
+printf '{"commitlint": {}}\n' >"$rules_repo/package.json"
+printf 'repos: [conventional-pre-commit]\n' >"$rules_repo/.pre-commit-config.yaml"
+: >"$rules_repo/node_modules/dep/CONTRIBUTING.md"
+# Run from a subdirectory: rules live at the repo root, wherever the caller is.
+found="$(cd "$rules_repo/sub" && eval "$find_rules" 2>/dev/null)"
+missed=""
+for f in $RULE_FILES package.json .pre-commit-config.yaml; do
+  printf '%s\n' "$found" | grep -qE "/${f//./\\.}\$" || missed="$missed $f"
+done
+if [ -n "$find_rules" ] && [ -z "$missed" ]; then
+  pass "commit-message.md's command finds every written-rule file"
+else
+  fail "commit-message.md's command finds every written-rule file (missed:${missed:- no command})"
+fi
+if [ -n "$found" ] && ! printf '%s\n' "$found" | grep -q 'node_modules'; then
+  pass "commit-message.md's command skips dependencies"
+else
+  fail "commit-message.md's command skips dependencies"
+fi
+rm -rf "$rules_repo"
+# Each skill that writes a title names the search itself. Why: a trial read the
+# reference and went straight to the message without searching.
+for name in commit share-pr; do
+  if line_has_all "$REPO_ROOT/skills/$name/SKILL.md" 'commit-message.md' 'written-rules search' 'own command' 'Why:'; then
+    pass "skills/$name says to run the written-rules search"
+  else
+    fail "skills/$name says to run the written-rules search"
+  fi
+done
+if [ -f "$SHARE_SKILL_MD" ] \
+    && line_has_all "$SHARE_SKILL_MD" 'Reuse the commit subject' 'already in that format'; then
+  pass "share-pr reuses a lone commit's subject only when it is in the format"
+else
+  fail "share-pr reuses a lone commit's subject only when it is in the format"
+fi
+if [ -f "$MESSAGE_REF" ] \
+    && section_line_has_all "$MESSAGE_REF" '## Choosing the emoji' 'PR title' 'main purpose'; then
+  pass "commit-message.md says a PR title's emoji follows the PR's main purpose"
+else
+  fail "commit-message.md says a PR title's emoji follows the PR's main purpose"
+fi
+
+# --- commit: the message file is written first, and a failed write stops ------
+# Why: the Write tool refuses a file it has not read, so a file mktemp creates
+# up front makes the write fail; a trial then ran `git commit` anyway, and
+# commit-and-share-pr would push whatever that commit held.
+COMMIT_SKILL="$REPO_ROOT/skills/commit/SKILL.md"
+if [ -f "$COMMIT_SKILL" ] \
+    && line_has_all "$COMMIT_SKILL" 'Commit from a file' '`mktemp -d`' '<dir>/message'; then
+  pass "commit writes its message to a new file inside a mktemp -d directory"
+else
+  fail "commit writes its message to a new file inside a mktemp -d directory"
+fi
+if [ -f "$COMMIT_SKILL" ] \
+    && line_has_all "$COMMIT_SKILL" 'If the Write fails' 'do not run `git commit`' 'Why:'; then
+  pass "commit does not run git commit when writing the message fails"
+else
+  fail "commit does not run git commit when writing the message fails"
+fi
+
+# share-pr writes its title and body the same way. Why: after a failed write,
+# `gh` would open or edit the PR with a missing title or description.
+SHARE_SKILL="$REPO_ROOT/skills/share-pr/SKILL.md"
+if [ -f "$SHARE_SKILL" ] \
+    && line_has_all "$SHARE_SKILL" '`mktemp -d`' '<dir>/title' '<dir>/body.md'; then
+  pass "share-pr writes its title and body to new files inside a mktemp -d directory"
+else
+  fail "share-pr writes its title and body to new files inside a mktemp -d directory"
+fi
+if [ -f "$SHARE_SKILL" ] \
+    && line_has_all "$SHARE_SKILL" 'If either Write fails' 'do not run `gh pr create` or `gh pr edit`' 'Why:'; then
+  pass "share-pr does not run gh when writing the title or body fails"
+else
+  fail "share-pr does not run gh when writing the title or body fails"
 fi
 
 # --- absence checks: every path the Phase 7 cut deletes stays deleted ----

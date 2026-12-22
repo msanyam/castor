@@ -1,6 +1,6 @@
 ---
 name: share-pr
-description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit.
+description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit; castor:commit-and-share-pr does both.
 ---
 
 # share-pr
@@ -63,7 +63,7 @@ Then wait for everything launched.
 
 ## 4. Create
 
-1. Write the title. Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow its format, applied to the branch as a whole. Reuse the commit subject when the branch has one commit.
+1. Write the title. Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow its format, applied to the branch as a whole. Run its written-rules search as its own command before choosing the format. Why: a trial read that file and never searched, so a rule in `CONTRIBUTING.md` would have been missed. Reuse the commit subject when the branch has one commit and the subject is already in that format. Otherwise, for the gitmoji format, Read all of `${CLAUDE_PLUGIN_ROOT}/shared/gitmoji.md` before picking the emoji.
 2. Write the body (see Body).
 3. Open it as a draft, directly, without asking for confirmation. A draft unless the human asked for ready for review; then omit `--draft`.
 
@@ -78,7 +78,7 @@ gh pr create --draft --base <base> --title "$(cat <title-file>)" --body-file <bo
 - **Incremental.** Read `git log --oneline <prev>..HEAD` and `git diff <prev>..HEAD`. Amend the existing body to fold those commits in. Edit only the parts they touched, and keep every section the human wrote.
 - **Full refresh.** Replace the whole body from the writers' output, and keep any section the human added.
 
-Keep the title unless the new commits changed the PR's scope enough to make it wrong. Do not change the draft or ready state.
+Keep the title unless the new commits changed the PR's scope enough to make it wrong; write a new one as in section 4 step 1. Do not change the draft or ready state.
 
 ```bash
 gh pr edit <number> --title "$(cat <title-file>)" --body-file <body-file>
@@ -88,7 +88,7 @@ Print the PR URL and say the PR was updated.
 
 ## Body
 
-Run `mktemp` twice, for a body file and a title file, then write each into its file with the Write tool. Pass them with `--body-file` and `--title "$(cat <title-file>)"`. Remove both files after `gh` returns, success or not. Never put the body or the title in a shell argument. Why: the body holds backticks, `$` and code fences from the LLD, and the title comes from commit and diff text, so shell interpolation corrupts them, or runs that text as commands.
+Make one directory with `mktemp -d`, then write the title to `<dir>/title` (`<title-file>`) and the body to `<dir>/body.md` (`<body-file>`) with the Write tool. Why: Write refuses to overwrite a file it has not read, so a file that `mktemp` creates first makes the write fail. If either Write fails, stop, report it and say the branch is already pushed; do not run `gh pr create` or `gh pr edit`. Why: the PR would open or change with a missing title or description. Pass them with `--body-file` and `--title "$(cat <title-file>)"`. After `gh` returns, success or not, `rm` both files and `rmdir` the directory. Never put the body or the title in a shell argument. Why: the body holds backticks, `$` and code fences from the LLD, and the title comes from commit and diff text, so shell interpolation corrupts them, or runs that text as commands.
 
 Sections, in this order:
 
