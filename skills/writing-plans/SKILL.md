@@ -13,8 +13,9 @@ Write implementation plans for an engineer who has not seen this codebase or thi
 
 **Context:** If working in an isolated worktree, it should have been created via the `superpowers:using-git-worktrees` skill at execution time.
 
-**Save plans to:** `docs/superpowers/plans/YYYY-MM-DD-<feature-name>.md`
+**Save plans to:** `docs/castor/plans/YYYY-MM-DD-<feature-name>.md`
 - (User preferences for plan location override this default)
+- Look for earlier specs and plans in `docs/superpowers/` too. Why: files from before the rename stay there.
 
 ## Scope Check
 
@@ -183,7 +184,7 @@ to read. Ask them to review the plan and confirm it captures what they want;
 wait for that review before implementation. Subagent-driven development is
 the only execution method, so there is no method to choose.
 
-**"Plan complete and saved to `docs/superpowers/plans/<filename>.md`. Please review the plan. Does it capture what you want?"**
+**"Plan complete and saved to `docs/castor/plans/<filename>.md`. Please review the plan. Does it capture what you want?"**
 
 **After the review:**
 - **REQUIRED SUB-SKILL:** Use castor:subagent-driven-development

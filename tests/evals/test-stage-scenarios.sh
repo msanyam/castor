@@ -481,6 +481,42 @@ test_stage_scenarios_name_ending_in_using_superpowers_is_left_unchanged() {
     assert_src_unmodified "using-superpowers: the source tree is left untouched for the lookbehind twin" "$before" "$src"
 }
 
+# A scenario whose post() names docs/superpowers checks where castor writes, and
+# castor writes to docs/castor. Why: left alone, such a scenario fails (or, when
+# the check is negated, passes without testing anything) after the rename.
+test_stage_scenarios_output_path_in_post_becomes_docs_castor() {
+    local src dst
+    src="$(make_src output-path-post)"
+    dst="$TEST_ROOT/output-path-post/dst"
+    mkdir -p "$src/scen"
+    printf "pre() {\n    not file-exists 'docs/superpowers'\n}\n\npost() {\n    file-exists 'docs/superpowers/plans/*.md'\n}\n" \
+        > "$src/scen/checks.sh"
+    printf '{"args":["docs/superpowers/plans/*.md"]}\n' > "$src/scen/checks-manifest.json"
+    printf 'A plan exists under docs/superpowers/plans/.\n' > "$src/scen/story.md"
+    run_stage "$src" "$dst"
+    assert_file_equals "output path: checks.sh is retargeted in pre() and post()" "$dst/scen/checks.sh" \
+        $'pre() {\n    not file-exists \'docs/castor\'\n}\n\npost() {\n    file-exists \'docs/castor/plans/*.md\'\n}\n'
+    assert_file_equals "output path: checks-manifest.json is retargeted" "$dst/scen/checks-manifest.json" \
+        $'{"args":["docs/castor/plans/*.md"]}\n'
+    assert_file_equals "output path: story.md is retargeted" "$dst/scen/story.md" \
+        $'A plan exists under docs/castor/plans/.\n'
+}
+
+# A scenario that plants docs/superpowers files keeps the path. Why: its setup
+# helpers still create the old folder, and castor must still find files there.
+test_stage_scenarios_planted_path_in_pre_only_is_left_unchanged() {
+    local src dst
+    src="$(make_src planted-path-pre)"
+    dst="$TEST_ROOT/planted-path-pre/dst"
+    mkdir -p "$src/scen"
+    printf "pre() {\n    file-exists 'docs/superpowers/plans/a.md'\n}\n\npost() {\n    git-repo\n}\n" \
+        > "$src/scen/checks.sh"
+    printf 'You have a plan at docs/superpowers/plans/a.md.\n' > "$src/scen/story.md"
+    run_stage "$src" "$dst"
+    assert_staged_unchanged "planted path: checks.sh is left unchanged" "$src/scen/checks.sh" "$dst/scen/checks.sh"
+    assert_staged_unchanged "planted path: story.md is left unchanged" "$src/scen/story.md" "$dst/scen/story.md"
+}
+
 test_stage_scenarios_no_matching_files_exits_1
 test_stage_scenarios_prefixed_using_superpowers_becomes_castor_using_castor
 test_stage_scenarios_name_ending_in_using_superpowers_is_left_unchanged
@@ -489,6 +525,8 @@ test_stage_scenarios_using_superpowers_extra_twin_takes_generic_rule
 test_stage_scenarios_leftover_superpowers_warns
 test_stage_scenarios_leftover_in_manifest_json_warns
 test_stage_scenarios_clean_rewrite_emits_no_warning
+test_stage_scenarios_output_path_in_post_becomes_docs_castor
+test_stage_scenarios_planted_path_in_pre_only_is_left_unchanged
 
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "STATUS: FAILED ($FAILURES failure(s))"

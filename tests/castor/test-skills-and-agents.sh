@@ -671,6 +671,32 @@ else
   fail "skills/using-castor/SKILL.md frontmatter name is using-castor"
 fi
 
+# --- output folder: new specs and plans go to docs/castor ------------------
+# Files from before the rename stay in docs/superpowers, so each skill that saves
+# or opens one must also say to look there. Why: a session that only knows the new
+# folder reports an existing plan as missing.
+for pair in brainstorming:specs writing-plans:plans subagent-driven-development:plans; do
+  skill="${pair%%:*}"
+  md="$REPO_ROOT/skills/$skill/SKILL.md"
+  if grep -qF "docs/castor/${pair##*:}/" "$md"; then
+    pass "$skill names docs/castor/${pair##*:}/"
+  else
+    fail "$skill names docs/castor/${pair##*:}/"
+  fi
+  if [ "$(grep -cF 'docs/superpowers' "$md")" -eq 1 ] && line_has_all "$md" 'docs/superpowers/' 'too' 'Why:'; then
+    pass "$skill mentions docs/superpowers once, as a second place to look"
+  else
+    fail "$skill mentions docs/superpowers once, as a second place to look"
+  fi
+done
+stray="$(cd "$REPO_ROOT" && grep -rlF 'docs/superpowers' skills agents shared hooks \
+  | grep -vE '^skills/(brainstorming|writing-plans|subagent-driven-development)/SKILL.md$' || true)"
+if [ -z "$stray" ]; then
+  pass "no other shipped file names docs/superpowers"
+else
+  fail "no other shipped file names docs/superpowers (found: $stray)"
+fi
+
 # --- bad-plan fixture: the Slice 2 Try-it needs it to trigger findings -----
 # Not under skills/ or agents/, so check 10 does not scan it; leak-check it here.
 if [ -f "$FIXTURE" ]; then
