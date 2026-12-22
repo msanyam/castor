@@ -1,0 +1,18 @@
+version: 1
+base_branch: main
+ledger: docs/castor/ledger.jsonl
+verify: [npm test, "npm run lint"]
+ship: [castor:commit, castor:share-pr]
+worktree:
+  seed_files: [.env, .claude/settings.local.json]
+  seed_any_of: [client/.env, client/.env.local]
+  install: [touch .installed]
+  setup: scripts/worktree-extra.sh
+reviewers:
+  - agent: castor:lld-reviewer
+  - agent: migration-reviewer
+    when: SQL under db/migrations/
+writers:
+  - agent: castor:code-writer
+improver:
+  checks: [make lint-docs]

@@ -1,0 +1,690 @@
+#!/usr/bin/env bash
+# Structural checks for castor's own skills and agents: frontmatter, description
+# shape, size budgets, read-only reviewer tools, castor:<name> references that
+# resolve, no local paths or emails, and the lld-reviewer rubric item format.
+# Content quality is judged by reviewers; this script checks only what a shell can.
+# Takes no arguments. The repo root is $SCRIPT_DIR/../..
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+AGENTS_DIR="$REPO_ROOT/agents"
+LLD="$AGENTS_DIR/lld-reviewer.md"
+# Rubric files whose item lines are checked (11-13). Why: D4 moved the rubric out of
+# lld-reviewer so lld-writer reads the same items.
+RUBRICS="shared/lld-rubric.md"
+
+SKILLS="implement-feature spec-review castor-init worktree code-review commit share-pr pr-review resolve-pr-comments improve-agents"
+# Skills only the human invokes; each must set disable-model-invocation: true.
+# Why: D7, so a model never runs a skill that writes the manifest or creates worktrees on its own.
+USER_ONLY_SKILLS="castor-init worktree code-review pr-review improve-agents"
+FIXTURE="$SCRIPT_DIR/fixtures/bad-plan.md"
+
+SKILL_BYTES_MAX=9216
+DESCRIPTION_CHARS_MAX=1024
+AGENT_BYTES_MAX=16384
+# Agents allowed Write/Edit (WRITE_AGENTS) or Agent (ORCHESTRATORS); every other
+# agent must have neither. Why: a reviewer that can edit or spawn can change what
+# it judges.
+WRITE_AGENTS="test-writer code-writer agents-improver"
+ORCHESTRATORS="work-manager code-reviewer agents-improver"
+# Agents that must name their own convention file within the first 20 body
+# lines. Later slices append lld-reviewer, lld-writer and the rest.
+# Why: each agent reads .claude/castor/<agent>.md first (for example
+# `agents/lld-reviewer.md` `## Before reviewing`), so a repo can add per-agent
+# conventions without editing the plugin.
+CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver"
+# Paths that must stay free of local paths and emails; absent paths are skipped.
+# Why: the repo is public.
+LEAK_PATHS="skills/implement-feature skills/spec-review skills/castor-init skills/worktree skills/code-review skills/pr-review skills/commit skills/share-pr skills/resolve-pr-comments skills/improve-agents agents shared docs/contract.md docs/migration.md tests/castor/fixtures"
+RUBRIC_RE='^- \*\*lld\.(tree|stack|sig|slice)-[a-z0-9-]+\*\* \((BLOCKER|WARNING|SUGGESTION)\)'
+LEAK_RE='/Users/|/home/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+
+PASSES=0
+FAILURES=0
+
+pass() { echo "  [PASS] $1"; PASSES=$((PASSES + 1)); }
+fail() { echo "  [FAIL] $1"; FAILURES=$((FAILURES + 1)); }
+
+# Frontmatter: lines between the first and second '---', first line must be '---'.
+frontmatter_of() {
+  awk 'NR==1 && $0!="---"{exit} NR>1 && $0=="---"{exit} NR>1{print}' "$1"
+}
+
+# Value of a frontmatter key, including indented continuation lines, joined by spaces.
+fm_value() {
+  printf '%s\n' "$1" | awk -v key="$2" '
+    index($0, key ":") == 1 { sub("^" key ":[ ]*", ""); print; found=1; next }
+    found && /^[ ]/ { print; next }
+    found { exit }' | tr '\n' ' ' | sed 's/ *$//'
+}
+
+byte_size() { wc -c < "$1" | tr -d ' '; }
+
+# leak_check <label> <file...>: pass only on grep rc 1 (no match). A match (rc 0)
+# or a grep error (rc 2+, e.g. an unreadable file) fails, so errors never read as clean.
+leak_check() {
+  local label="$1" out rc
+  shift
+  out="$(grep -nE "$LEAK_RE" "$@" /dev/null)"
+  rc=$?
+  if [ "$rc" -eq 1 ]; then
+    pass "$label"
+  elif [ "$rc" -eq 0 ]; then
+    fail "$label"
+    printf '%s\n' "$out" | head -10 | sed 's/^/    /'
+  else
+    fail "$label (grep error, rc=$rc)"
+    printf '%s\n' "$out" | head -10 | sed 's/^/    /'
+  fi
+}
+
+echo "castor skills and agents structure"
+
+FILES_UNDER_TEST=()
+
+# --- skills: checks 1-3 ---------------------------------------------------
+for name in $SKILLS; do
+  skill_md="$REPO_ROOT/skills/$name/SKILL.md"
+  if [ ! -f "$skill_md" ]; then
+    fail "skills/$name/SKILL.md exists"
+    continue
+  fi
+  pass "skills/$name/SKILL.md exists"
+  FILES_UNDER_TEST+=("$skill_md")
+
+  fm="$(frontmatter_of "$skill_md")"
+  if printf '%s\n' "$fm" | grep -q "^name: $name\$"; then
+    pass "skills/$name frontmatter name is $name"
+  else
+    fail "skills/$name frontmatter name is $name"
+  fi
+
+  description="$(fm_value "$fm" description)"
+  case "$description" in
+    "Use when"*) pass "skills/$name description starts with 'Use when'" ;;
+    *) fail "skills/$name description starts with 'Use when' (got: ${description:0:60})" ;;
+  esac
+  if [ "${#description}" -le "$DESCRIPTION_CHARS_MAX" ]; then
+    pass "skills/$name description within $DESCRIPTION_CHARS_MAX chars (${#description})"
+  else
+    fail "skills/$name description within $DESCRIPTION_CHARS_MAX chars (${#description})"
+  fi
+
+  size="$(byte_size "$skill_md")"
+  if [ "$size" -le "$SKILL_BYTES_MAX" ]; then
+    pass "skills/$name/SKILL.md within $SKILL_BYTES_MAX bytes ($size)"
+  else
+    fail "skills/$name/SKILL.md within $SKILL_BYTES_MAX bytes ($size)"
+  fi
+done
+
+# --- user-only skills: disable-model-invocation (D7) ----------------------
+for name in $USER_ONLY_SKILLS; do
+  skill_md="$REPO_ROOT/skills/$name/SKILL.md"
+  if [ ! -f "$skill_md" ]; then
+    fail "skills/$name sets disable-model-invocation: true (file missing)"
+    continue
+  fi
+  if frontmatter_of "$skill_md" | grep -qE '^disable-model-invocation:[ ]*true[ ]*$'; then
+    pass "skills/$name sets disable-model-invocation: true"
+  else
+    fail "skills/$name sets disable-model-invocation: true"
+  fi
+done
+
+# --- agents: checks 4-7 ---------------------------------------------------
+agent_count=0
+for agent_md in "$AGENTS_DIR"/*.md; do
+  [ -f "$agent_md" ] || continue
+  agent_count=$((agent_count + 1))
+  base="$(basename "$agent_md" .md)"
+  FILES_UNDER_TEST+=("$agent_md")
+
+  fm="$(frontmatter_of "$agent_md")"
+  fm_name="$(fm_value "$fm" name)"
+  if [ "$fm_name" = "$base" ]; then
+    pass "agents/$base.md frontmatter name matches basename"
+  else
+    fail "agents/$base.md frontmatter name matches basename (got: $fm_name)"
+  fi
+
+  description="$(fm_value "$fm" description)"
+  case "$description" in
+    *"Use when"*) pass "agents/$base.md description contains 'Use when'" ;;
+    *) fail "agents/$base.md description contains 'Use when'" ;;
+  esac
+  case "$description" in
+    *"Does NOT"*) pass "agents/$base.md description contains 'Does NOT'" ;;
+    *) fail "agents/$base.md description contains 'Does NOT'" ;;
+  esac
+
+  if printf '%s\n' "$fm" | grep -q '^model:'; then
+    pass "agents/$base.md frontmatter has model:"
+  else
+    fail "agents/$base.md frontmatter has model:"
+  fi
+  if printf '%s\n' "$fm" | grep -q '^tools:'; then
+    pass "agents/$base.md frontmatter has tools:"
+  else
+    fail "agents/$base.md frontmatter has tools:"
+  fi
+
+  tools="$(fm_value "$fm" tools)"
+  has_write=0
+  has_agent=0
+  printf '%s' "$tools" | grep -qE '(^|[^A-Za-z])(Write|Edit)([^A-Za-z]|$)' && has_write=1
+  printf '%s' "$tools" | grep -qE '(^|[^A-Za-z])Agent([^A-Za-z]|$)' && has_agent=1
+  case " $WRITE_AGENTS " in
+    *" $base "*)
+      if [ "$has_write" -eq 1 ]; then
+        pass "agents/$base.md is a write agent and has Write/Edit"
+      else
+        fail "agents/$base.md is a write agent and has Write/Edit (tools: $tools)"
+      fi ;;
+    *)
+      if [ "$has_write" -eq 0 ]; then
+        pass "agents/$base.md tools has neither Write nor Edit"
+      else
+        fail "agents/$base.md tools has neither Write nor Edit (tools: $tools)"
+      fi ;;
+  esac
+  case " $ORCHESTRATORS " in
+    *" $base "*)
+      if [ "$has_agent" -eq 1 ]; then
+        pass "agents/$base.md is an orchestrator and has Agent"
+      else
+        fail "agents/$base.md is an orchestrator and has Agent (tools: $tools)"
+      fi ;;
+    *)
+      if [ "$has_agent" -eq 0 ]; then
+        pass "agents/$base.md tools does not include Agent"
+      else
+        fail "agents/$base.md tools does not include Agent (tools: $tools)"
+      fi ;;
+  esac
+done
+if [ "$agent_count" -eq 0 ]; then
+  fail "agents/*.md has at least one agent"
+fi
+
+# --- agent size budget: check 8 (D24: one cap for every agent) -------------
+for agent_md in "$AGENTS_DIR"/*.md; do
+  [ -f "$agent_md" ] || continue
+  base="$(basename "$agent_md" .md)"
+  size="$(byte_size "$agent_md")"
+  if [ "$size" -le "$AGENT_BYTES_MAX" ]; then
+    pass "agents/$base.md within $AGENT_BYTES_MAX bytes ($size)"
+  else
+    fail "agents/$base.md within $AGENT_BYTES_MAX bytes ($size)"
+  fi
+done
+
+# --- castor:<name> references resolve: check 9 -----------------------------
+# The pattern needs a letter or digit after the colon, so the alias sentence's
+# 'castor:<name>' is never matched.
+unresolved=""
+if [ "${#FILES_UNDER_TEST[@]}" -gt 0 ]; then
+  while IFS= read -r token; do
+    ref="${token#castor:}"
+    if [ -f "$REPO_ROOT/skills/$ref/SKILL.md" ] || [ -f "$AGENTS_DIR/$ref.md" ]; then
+      continue
+    fi
+    unresolved="$unresolved $token"
+  done < <(grep -hoE 'castor:[a-z0-9][a-z0-9-]*' "${FILES_UNDER_TEST[@]}" | sort -u)
+fi
+if [ -z "$unresolved" ]; then
+  pass "every castor:<name> reference resolves to a skill or agent"
+else
+  fail "every castor:<name> reference resolves to a skill or agent"
+  echo "    unresolved:$unresolved"
+fi
+
+# --- no local paths or emails: check 10 ------------------------------------
+if [ "${#FILES_UNDER_TEST[@]}" -gt 0 ]; then
+  leak_check "no /Users/, /home/ or email address in skills and agents" "${FILES_UNDER_TEST[@]}"
+else
+  fail "no /Users/, /home/ or email address in skills and agents (no files found)"
+fi
+
+# --- convention file named in the first 20 body lines (agents/lld-reviewer.md `## Before reviewing`) -----------------
+for base in $CONVENTION_AGENTS; do
+  f="$AGENTS_DIR/$base.md"
+  if [ ! -f "$f" ]; then
+    fail "agents/$base.md names .claude/castor/$base.md in its first 20 body lines (file missing)"
+    continue
+  fi
+  # Body = everything after the closing '---' of the frontmatter.
+  if awk 'NR==1{next} !b && $0=="---"{b=1; next} b{n++; if(n<=20) print}' "$f" \
+      | grep -qF ".claude/castor/$base.md"; then
+    pass "agents/$base.md names .claude/castor/$base.md in its first 20 body lines"
+  else
+    fail "agents/$base.md names .claude/castor/$base.md in its first 20 body lines"
+  fi
+done
+
+# --- leak scan over LEAK_PATHS: absent paths are skipped --------------------
+leak_targets=()
+for p in $LEAK_PATHS; do
+  [ -e "$REPO_ROOT/$p" ] && leak_targets+=("$REPO_ROOT/$p")
+done
+if [ "${#leak_targets[@]}" -gt 0 ]; then
+  leak_files=()
+  while IFS= read -r f; do leak_files+=("$f"); done < <(find "${leak_targets[@]}" -type f | sort)
+  if [ "${#leak_files[@]}" -gt 0 ]; then
+    leak_check "no /Users/, /home/ or email address under LEAK_PATHS" "${leak_files[@]}"
+  fi
+fi
+
+# --- rubric files: checks 11-13 ---------------------------------------------
+for rel in $RUBRICS; do
+  rf="$REPO_ROOT/$rel"
+  if [ -f "$rf" ]; then
+    items="$(grep -n '^- \*\*lld\.' "$rf" || true)"
+    if [ -n "$items" ]; then
+      pass "$rel has rubric item lines"
+    else
+      fail "$rel has rubric item lines"
+    fi
+
+    malformed="$(printf '%s\n' "$items" | grep -v '^$' | grep -vE "^[0-9]+:${RUBRIC_RE#^}" || true)"
+    if [ -z "$malformed" ]; then
+      pass "$rel: every rubric item line matches the item format"
+    else
+      fail "$rel: every rubric item line matches the item format"
+      printf '%s\n' "$malformed" | head -10 | sed 's/^/    /'
+    fi
+
+    ids="$(printf '%s\n' "$items" | grep -v '^$' | sed -E 's/^[0-9]+:- \*\*(lld\.[^*]*)\*\*.*/\1/')"
+    dupes="$(printf '%s\n' "$ids" | grep -v '^$' | sort | uniq -d || true)"
+    if [ -z "$dupes" ]; then
+      pass "$rel: rubric ids are unique"
+    else
+      fail "$rel: rubric ids are unique"
+      printf '%s\n' "$dupes" | sed 's/^/    duplicate: /'
+    fi
+
+    no_why="$(printf '%s\n' "$items" | grep -v '^$' | grep -v 'Why:' || true)"
+    if [ -z "$no_why" ]; then
+      pass "$rel: every rubric item line contains 'Why:'"
+    else
+      fail "$rel: every rubric item line contains 'Why:'"
+      printf '%s\n' "$no_why" | head -10 | sed 's/^/    /'
+    fi
+  else
+    fail "$rel has rubric item lines (file missing)"
+    fail "$rel: every rubric item line matches the item format (file missing)"
+    fail "$rel: rubric ids are unique (file missing)"
+    fail "$rel: every rubric item line contains 'Why:' (file missing)"
+  fi
+done
+
+# lld-reviewer reads the shared rubric and holds no item lines of its own (D4).
+if [ -f "$LLD" ]; then
+  if grep -qF 'shared/lld-rubric.md' "$LLD"; then
+    pass "agents/lld-reviewer.md references shared/lld-rubric.md"
+  else
+    fail "agents/lld-reviewer.md references shared/lld-rubric.md"
+  fi
+  if grep -q '^- \*\*lld\.' "$LLD"; then
+    fail "agents/lld-reviewer.md has no '- **lld.' lines"
+  else
+    pass "agents/lld-reviewer.md has no '- **lld.' lines"
+  fi
+else
+  fail "agents/lld-reviewer.md references shared/lld-rubric.md (file missing)"
+  fail "agents/lld-reviewer.md has no '- **lld.' lines (file missing)"
+fi
+
+# lld-writer reads the same rubric. Why: D4, one rubric for writer and reviewer.
+LLD_WRITER="$AGENTS_DIR/lld-writer.md"
+if [ -f "$LLD_WRITER" ] && grep -qF 'shared/lld-rubric.md' "$LLD_WRITER"; then
+  pass "agents/lld-writer.md references shared/lld-rubric.md"
+else
+  fail "agents/lld-writer.md references shared/lld-rubric.md"
+fi
+
+# Both rubric readers carry the BLOCKED exit (`agents/lld-reviewer.md` `## Rubric`,
+# `agents/lld-writer.md` `## Before writing`). Why: a run without its rubric looks
+# clean and is not (spec D4).
+for base in lld-reviewer lld-writer; do
+  if [ -f "$AGENTS_DIR/$base.md" ] \
+      && grep -qF '## Status: BLOCKED (rubric unreadable)' "$AGENTS_DIR/$base.md"; then
+    pass "agents/$base.md has the '## Status: BLOCKED (rubric unreadable)' exit"
+  else
+    fail "agents/$base.md has the '## Status: BLOCKED (rubric unreadable)' exit"
+  fi
+done
+
+# The rubric move is verbatim: 34 items, the Setup count in S4.2. Why: a dropped
+# item silently weakens every review.
+RUBRIC_COUNT_EXPECTED=34
+rubric_count="$(grep -c '^- \*\*lld\.' "$REPO_ROOT/shared/lld-rubric.md" 2>/dev/null || true)"
+if [ "$rubric_count" = "$RUBRIC_COUNT_EXPECTED" ]; then
+  pass "shared/lld-rubric.md has exactly $RUBRIC_COUNT_EXPECTED rubric items"
+else
+  fail "shared/lld-rubric.md has exactly $RUBRIC_COUNT_EXPECTED rubric items (found ${rubric_count:-none})"
+fi
+
+# --- contract edge cases E5 and E6: text-presence checks ------------------
+# docs/castor/specs/2026-12-05-contract-edge-cases.md `### E5` and `### E6`.
+# Most checks pin key tokens, not exact wording, so a rewording passes and a
+# removal fails; the E5 checks assert whole sentences (see there).
+
+# window_has <file> <anchor> <needle> <radius>: true when <needle> appears on a
+# line within <radius> lines of a line containing <anchor> (fixed strings).
+window_has() {
+  awk -v anchor="$2" -v needle="$3" -v radius="$4" '
+    { line[NR] = $0 }
+    index($0, anchor) { a[++n] = NR }
+    END {
+      for (i = 1; i <= n; i++)
+        for (j = a[i] - radius; j <= a[i] + radius; j++)
+          if (j >= 1 && j <= NR && index(line[j], needle)) found = 1
+      exit found ? 0 : 1
+    }' "$1"
+}
+
+# line_has_all <file> <token...>: true when one line contains every token
+# (fixed strings). A leading '!' on a token means the line must NOT contain it.
+line_has_all() {
+  local file="$1"
+  shift
+  # Tokens are joined with the ASCII unit separator (\034), not a newline: BSD awk
+  # rejects a newline inside -v.
+  awk -v toks="$(printf '%s\034' "$@")" '
+    BEGIN { n = split(toks, t, "\034") - 1 }
+    {
+      ok = 1
+      for (i = 1; i <= n; i++) {
+        tok = t[i]
+        if (substr(tok, 1, 1) == "!") { if (index($0, substr(tok, 2))) ok = 0 }
+        else if (!index($0, tok)) ok = 0
+      }
+      if (ok) { found = 1; exit }
+    }
+    END { exit found ? 0 : 1 }' "$file"
+}
+
+# E5: both places that hand the human `git worktree remove --force <path>` say to
+# run it only when no other review of this PR is running. Why: `--force` removes a
+# worktree regardless of what is using it, so run beside another review of the same
+# PR it deletes the files that review is reading.
+# Each check anchors on the existing prose of its step, not on the bare command, so
+# deleting the phrase from one step cannot be covered by the other.
+CODE_REVIEWER="$AGENTS_DIR/code-reviewer.md"
+# The whole sentence is asserted, not a phrase. Why: a bare phrase can survive in a
+# sentence that no longer tells the human to wait. The two sentences differ in case
+# (`Say` / `say`), so one place cannot cover the other.
+E5_STEP2='Say to run it only when no other review of this PR is running.'
+E5_STEP7='say to run it only when no other review of this PR is running.'
+# Step 2 (`create` failed, `<path> already exists`, a leftover worktree): the case
+# spec E5 exists for.
+if [ -f "$CODE_REVIEWER" ] \
+    && window_has "$CODE_REVIEWER" 'already exists' "$E5_STEP2" 1; then
+  pass "agents/code-reviewer.md step 2 (leftover worktree) has the sentence: $E5_STEP2"
+else
+  fail "agents/code-reviewer.md step 2 (leftover worktree) has the sentence: $E5_STEP2"
+fi
+# Step 7 (removal failed, manual command under `## Agents`).
+if [ -f "$CODE_REVIEWER" ] \
+    && window_has "$CODE_REVIEWER" 'If removal fails' "$E5_STEP7" 1; then
+  pass "agents/code-reviewer.md step 7 (removal failed) has the sentence: $E5_STEP7"
+else
+  fail "agents/code-reviewer.md step 7 (removal failed) has the sentence: $E5_STEP7"
+fi
+
+# E6: sources.md guards ENC at 200 characters and documents the two limits.
+# Why: Claude Code hashes a project-dir name over 200 characters, so a name match
+# silently finds nothing, which reads like a quiet fortnight.
+SOURCES="$REPO_ROOT/skills/improve-agents/references/sources.md"
+
+# The guard is run, not grepped. Why: a text match on `${#ENC}` and `200` passes
+# `-le 2000`, `-ge 200` or a deleted `|| { ...; exit 1; }` tail, and a guard that
+# silently stops guarding brings back the quiet fortnight: a project path over 200
+# characters matches no Claude project directory and the run reports nothing.
+# run_guard <guard line> <length>: runs the line with ENC set to <length> 'a's in a
+# subshell, so its `exit 1` ends only the subshell. Sets GUARD_OUT (stdout and
+# stderr) and GUARD_RC.
+run_guard() {
+  local enc
+  enc="$(printf '%*s' "$2" '' | tr ' ' a)"
+  # shellcheck disable=SC2034  # ENC is read by the guard line that eval runs
+  GUARD_OUT="$(ENC="$enc"; eval "$1" 2>&1)"
+  GUARD_RC=$?
+}
+
+# Exactly one line must hold `${#ENC}`: none means the guard is gone (fail, not
+# skip), and several would mean prose is mixed in with the code and would be run.
+GUARD_LINE=""
+guard_count=0
+if [ -f "$SOURCES" ]; then
+  guard_count="$(grep -cF '${#ENC}' "$SOURCES")"
+  GUARD_LINE="$(grep -F '${#ENC}' "$SOURCES" | head -1)"
+fi
+if [ "$guard_count" -eq 1 ]; then
+  pass "sources.md holds exactly one line that tests \${#ENC}"
+else
+  fail "sources.md holds exactly one line that tests \${#ENC} (found $guard_count)"
+fi
+
+# 200 characters is the longest name Claude Code keeps unhashed: the guard must pass
+# silently.
+if [ "$guard_count" -eq 1 ]; then
+  run_guard "$GUARD_LINE" 200
+  if [ "$GUARD_RC" -eq 0 ] && [ -z "$GUARD_OUT" ]; then
+    pass "sources.md guard accepts an ENC of 200 characters silently"
+  else
+    fail "sources.md guard accepts an ENC of 200 characters silently (rc=$GUARD_RC, output: $GUARD_OUT)"
+  fi
+else
+  fail "sources.md guard accepts an ENC of 200 characters silently (no single guard line to run)"
+fi
+
+# 201 characters is hashed: the guard must stop the run (rc 1) with a message that
+# names the limit, so the stop is never silent.
+if [ "$guard_count" -eq 1 ]; then
+  run_guard "$GUARD_LINE" 201
+  case "$GUARD_OUT" in *200*) guard_says_200=1 ;; *) guard_says_200=0 ;; esac
+  if [ "$GUARD_RC" -eq 1 ] && [ "$guard_says_200" -eq 1 ]; then
+    pass "sources.md guard rejects an ENC of 201 characters with exit 1 and a message naming 200"
+  else
+    fail "sources.md guard rejects an ENC of 201 characters with exit 1 and a message naming 200 (rc=$GUARD_RC, output: $GUARD_OUT)"
+  fi
+else
+  fail "sources.md guard rejects an ENC of 201 characters with exit 1 and a message naming 200 (no single guard line to run)"
+fi
+
+# The guard's own message also says 200 and hash, so the sentence check skips any
+# line holding '${#ENC}'; otherwise deleting the sentence would still pass.
+if [ -f "$SOURCES" ] && line_has_all "$SOURCES" '200' 'hash' '!${#ENC}'; then
+  pass "sources.md says a name over 200 characters is hashed by Claude Code"
+else
+  fail "sources.md says a name over 200 characters is hashed by Claude Code"
+fi
+
+# A worktree dir (`ENC--worktrees-<name>`) can pass 200 while ENC does not; the
+# guard misses it. Why: sources.md must state the known limit so a silent empty
+# match on a long worktree name is not read as a quiet fortnight.
+if [ -f "$SOURCES" ] && line_has_all "$SOURCES" '--worktrees-' '200' 'match'; then
+  pass "sources.md says a worktree dir passing 200 characters is not matched"
+else
+  fail "sources.md says a worktree dir passing 200 characters is not matched"
+fi
+
+# agents-improver: a gather snippet that exits non-zero ends the run with the
+# snippet's own output under `## Status: BLOCKED`. Why: a failed snippet (such as
+# the ENC guard) otherwise yields empty files, and an empty gather reads like a
+# quiet fortnight; the output is the only place the cause is named.
+# window_has_all <file> <anchor> <radius> <needle...>: true when, around some line
+# containing <anchor> (radius lines either side), every needle appears.
+window_has_all() {
+  local file="$1" anchor="$2" radius="$3"
+  shift 3
+  awk -v anchor="$anchor" -v radius="$radius" -v toks="$(printf '%s\034' "$@")" '
+    BEGIN { n = split(toks, t, "\034") - 1 }
+    { line[NR] = $0 }
+    index($0, anchor) { a[++m] = NR }
+    END {
+      for (i = 1; i <= m; i++) {
+        text = ""
+        for (j = a[i] - radius; j <= a[i] + radius; j++)
+          if (j >= 1 && j <= NR) text = text "\n" line[j]
+        ok = 1
+        for (k = 1; k <= n; k++) if (!index(text, t[k])) ok = 0
+        if (ok) found = 1
+      }
+      exit found ? 0 : 1
+    }' "$file"
+}
+IMPROVER="$AGENTS_DIR/agents-improver.md"
+if [ -f "$IMPROVER" ] \
+    && window_has_all "$IMPROVER" 'snippet' 1 'BLOCKED' 'verbatim'; then
+  pass "agents/agents-improver.md returns a failed snippet's output verbatim under ## Status: BLOCKED"
+else
+  fail "agents/agents-improver.md returns a failed snippet's output verbatim under ## Status: BLOCKED"
+fi
+
+# improve-agents: where the skill reads the agents-improver return, a return that
+# starts with `## Status:` (BLOCKED or NEEDS_CONTEXT) is printed as it is and the
+# run stops, with no commit, push or push question. Why: such a return has no
+# `## Worktree` section, so without the rule it reads as an empty run with no cause
+# and the guard messages in sources.md reach nobody.
+# One line must hold both tokens: `## Status:` and `stop`, so a stray `stop` elsewhere
+# or a `## Status:` mention with no stop does not pass.
+IMPROVE_SKILL="$REPO_ROOT/skills/improve-agents/SKILL.md"
+if [ -f "$IMPROVE_SKILL" ] \
+    && line_has_all "$IMPROVE_SKILL" '## Status:' 'stop'; then
+  pass "skills/improve-agents/SKILL.md stops on an agents-improver return that starts with ## Status:"
+else
+  fail "skills/improve-agents/SKILL.md stops on an agents-improver return that starts with ## Status:"
+fi
+
+# --- pending items P7 and P9: text checks ---------------------------------
+# docs/castor/specs/2026-12-06-pending-items.md `### P7` and `### P9`.
+
+# after_marker_has_all <file> <anchor> <marker> <token...>: on the first line holding
+# <anchor> and <marker>, the text after the first <marker> contains every token
+# (fixed strings; a leading '!' means it must NOT contain it).
+after_marker_has_all() {
+  local file="$1" anchor="$2" marker="$3"
+  shift 3
+  awk -v anchor="$anchor" -v marker="$marker" -v toks="$(printf '%s\034' "$@")" '
+    BEGIN { n = split(toks, t, "\034") - 1 }
+    index($0, anchor) && (p = index($0, marker)) {
+      rest = substr($0, p + length(marker))
+      ok = 1
+      for (i = 1; i <= n; i++) {
+        tok = t[i]
+        if (substr(tok, 1, 1) == "!") { if (index(rest, substr(tok, 2))) ok = 0 }
+        else if (!index(rest, tok)) ok = 0
+      }
+      if (ok) { found = 1; exit }
+    }
+    END { exit found ? 0 : 1 }' "$file"
+}
+
+# section_line_has_all <file> <heading> <token...>: one line inside the section that
+# starts at the line equal to <heading> and ends before the next line starting
+# with '## ' holds every token (fixed strings). Anchors the check to the section, not
+# to the file.
+section_line_has_all() {
+  local file="$1" heading="$2"
+  shift 2
+  awk -v heading="$heading" -v toks="$(printf '%s\034' "$@")" '
+    BEGIN { n = split(toks, t, "\034") - 1 }
+    $0 == heading { inside = 1; next }
+    /^## / { inside = 0 }
+    inside {
+      ok = 1
+      for (i = 1; i <= n; i++) if (!index($0, t[i])) ok = 0
+      if (ok) { found = 1; exit }
+    }
+    END { exit found ? 0 : 1 }' "$file"
+}
+
+# P7: the worktree base default no longer carries the inferred Why; the Why cites
+# `shared/base-branch` and the literal default it replaced. Why: the old sentence
+# ("guessing a base ...") was inferred, and no spec states it.
+WORKTREE_SKILL="$REPO_ROOT/skills/worktree/SKILL.md"
+if [ -f "$WORKTREE_SKILL" ] \
+    && line_has_all "$WORKTREE_SKILL" 'With neither, it exits 1' '!guessing a base'; then
+  pass "skills/worktree/SKILL.md base default no longer says 'guessing a base'"
+else
+  fail "skills/worktree/SKILL.md base default no longer says 'guessing a base'"
+fi
+# The base-default line already names `shared/base-branch` before its Why, so the
+# tokens are matched only in the text after `Why:`.
+if [ -f "$WORKTREE_SKILL" ] \
+    && after_marker_has_all "$WORKTREE_SKILL" 'With neither, it exits 1' 'Why:' \
+         'shared/base-branch' 'a literal default of'; then
+  pass "skills/worktree/SKILL.md base default Why names shared/base-branch and 'a literal default of'"
+else
+  fail "skills/worktree/SKILL.md base default Why names shared/base-branch and 'a literal default of'"
+fi
+
+# P9: the improver's `## Return` says a `## Status:` return has that heading and none
+# of the five. Why: the caller keys on that heading, and a reader of the Return
+# section alone would add the five.
+if [ -f "$IMPROVER" ] \
+    && section_line_has_all "$IMPROVER" '## Return' \
+         '## Status: BLOCKED' '## Status: NEEDS_CONTEXT' 'none of the five headings'; then
+  pass "agents/agents-improver.md ## Return says a ## Status: return has none of the five headings"
+else
+  fail "agents/agents-improver.md ## Return says a ## Status: return has none of the five headings"
+fi
+
+# --- absence checks: every path the Phase 7 cut deletes stays deleted ----
+# docs/castor/specs/2026-12-01-phases-4-7.md `### 4.11 Phase 7 keep/delete` marks each of these delete.
+for rel in \
+    tests/claude-code/test-executing-plans-scripts.sh \
+    skills/executing-plans \
+    skills/dispatching-parallel-agents \
+    skills/using-castor/references/codex-tools.md \
+    skills/using-castor/references/gemini-tools.md \
+    skills/using-castor/references/pi-tools.md \
+    skills/using-castor/references/antigravity-tools.md \
+    skills/using-castor/references/hermes-tools.md \
+    skills/using-castor/references/muse-tools.md; do
+  if [ ! -e "$REPO_ROOT/$rel" ]; then
+    pass "$rel is deleted"
+  else
+    fail "$rel is deleted"
+  fi
+done
+
+# --- rename: the bootstrap skill is using-castor, not using-superpowers ----
+# docs/castor/specs/2026-12-08-rename-using-castor.md R1. Why: `castor:<name>` is the
+# identity a user sees, and a stale skills/using-superpowers directory would ship a
+# second bootstrap skill under the old name. using-castor is not in SKILLS because
+# its body stays upstream text, so only its name and the old path are checked here.
+if [ ! -e "$REPO_ROOT/skills/using-superpowers" ]; then
+  pass "skills/using-superpowers does not exist"
+else
+  fail "skills/using-superpowers does not exist"
+fi
+USING_CASTOR_MD="$REPO_ROOT/skills/using-castor/SKILL.md"
+if [ -f "$USING_CASTOR_MD" ] \
+    && frontmatter_of "$USING_CASTOR_MD" | grep -q '^name: using-castor$'; then
+  pass "skills/using-castor/SKILL.md frontmatter name is using-castor"
+else
+  fail "skills/using-castor/SKILL.md frontmatter name is using-castor"
+fi
+
+# --- bad-plan fixture: the Slice 2 Try-it needs it to trigger findings -----
+# Not under skills/ or agents/, so check 10 does not scan it; leak-check it here.
+if [ -f "$FIXTURE" ]; then
+  pass "tests/castor/fixtures/bad-plan.md exists"
+  if grep -q 'TODO stub for now' "$FIXTURE" && grep -q '^## Slice 1' "$FIXTURE" && grep -q '^## Slice 2' "$FIXTURE"; then
+    pass "bad-plan fixture has the unowned stub and two slices"
+  else
+    fail "bad-plan fixture has the unowned stub and two slices"
+  fi
+  leak_check "no /Users/, /home/ or email address in the bad-plan fixture" "$FIXTURE"
+else
+  fail "tests/castor/fixtures/bad-plan.md exists"
+fi
+
+echo
+echo "Passed: $PASSES  Failed: $FAILURES"
+[ "$FAILURES" -eq 0 ]

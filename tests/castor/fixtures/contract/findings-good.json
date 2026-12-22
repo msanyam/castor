@@ -1,0 +1,36 @@
+[
+  {
+    "agent": "lld-reviewer",
+    "severity": "BLOCKER",
+    "file": "docs/plans/example-plan.md",
+    "line": 42,
+    "section": "LLD / Call stacks",
+    "rule": "lld.stack-unowned-stub",
+    "found": "The call stack names a step with no owning task.",
+    "why": "An unowned step ships as a stub and nobody notices until runtime.",
+    "fix": "Assign the step to a task or remove it from the stack."
+  },
+  {
+    "agent": "code-reviewer",
+    "severity": "WARNING",
+    "file": "src/example/handler.py",
+    "line": 17,
+    "end_line": 23,
+    "section": "Error handling",
+    "rule": "guideline:docs/guidelines/errors.md#no-silent-catch",
+    "found": "The except block swallows the error and returns an empty list.",
+    "why": "A swallowed error makes a failed fetch look like an empty result.",
+    "fix": "Re-raise, or return an explicit error value the caller must handle."
+  },
+  {
+    "agent": "shellcheck",
+    "severity": "SUGGESTION",
+    "file": "scripts/example.sh",
+    "line": 9,
+    "section": "Quoting",
+    "rule": "shellcheck:SC2086",
+    "found": "Unquoted variable in a command argument.",
+    "why": "Word splitting breaks on paths with spaces.",
+    "fix": "Quote the expansion."
+  }
+]

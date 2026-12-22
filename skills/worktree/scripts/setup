@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Seed a fresh worktree from the main checkout and install its dependencies,
+# using the manifest's worktree block. Safe to re-run.
+#
+# Usage: setup [worktree-path]   (defaults to the current worktree)
+# Exit 1: the main checkout, or a failed install command. Exit 2: usage, a bad
+# path, or not inside a git repository (the message adds git's own first error
+# line when it printed one), or a malformed manifest (castor-config exits 2).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CONFIG="$(cd "$HERE/../../.." && pwd)/shared/castor-config"
+
+[[ $# -le 1 ]] || {
+  echo "usage: setup [worktree-path]" >&2
+  exit 2
+}
+
+if [[ $# -eq 1 ]]; then
+  WT="$(cd "$1" && pwd -P)" || exit 2
+else
+  WT="$(cd "$(git rev-parse --show-toplevel)" && pwd -P)" || exit 2
+fi
+cd "$WT"
+
+# Outside a repo rev-parse exits 128; map it to 2 so the exit codes stay
+# usage-or-path versus main-checkout. rev-parse never exits 0 with empty output
+# here, so this one guard covers the `cd ""` case (which succeeds in bash and
+# would resolve MAIN to the parent of $PWD).
+# Git's first stderr line rides along in the message. Why: discarding stderr made
+# every rev-parse failure (dubious ownership, corrupt .git, bad GIT_DIR) read as
+# "not inside a git repository", hiding the real cause. Stderr goes to a temp
+# file because $(...) can only return one stream and rev-parse must run once.
+GIT_ERR_FILE="$(mktemp)"
+COMMON="$(git rev-parse --path-format=absolute --git-common-dir 2>"$GIT_ERR_FILE")" || {
+  GIT_SAID="$(head -n 1 "$GIT_ERR_FILE")"
+  rm -f "$GIT_ERR_FILE"
+  echo "setup: not inside a git repository${GIT_SAID:+ (git said: $GIT_SAID)}" >&2
+  exit 2
+}
+rm -f "$GIT_ERR_FILE"
+MAIN="$(cd "$(dirname "$COMMON")" && pwd -P)"
+
+if [[ "$WT" == "$MAIN" ]]; then
+  echo "setup: '$WT' is the main checkout, not a worktree" >&2
+  exit 1
+fi
+# The linked files can carry real secrets. Without this, a mistyped path links
+# them into an arbitrary directory that .gitignore does not cover.
+if ! git worktree list --porcelain | sed -n 's/^worktree //p' | grep -qxF "$WT"; then
+  echo "setup: '$WT' is not a registered worktree of this repository" >&2
+  exit 2
+fi
+
+echo "Seeding $WT from $MAIN"
+
+# Links one file from the main checkout. Returns 1 when the source is absent.
+link_one() {
+  local f="$1"
+  # -e alone is false for a dangling symlink, and ln would then write through
+  # it to whatever it points at, outside the worktree.
+  if [[ -e "$WT/$f" || -L "$WT/$f" ]]; then
+    echo "  = $f (already present)"
+  elif [[ -e "$MAIN/$f" ]]; then
+    mkdir -p "$WT/$(dirname "$f")" && ln -s "$MAIN/$f" "$WT/$f" || {
+      echo "setup: failed to link $f" >&2
+      exit 1
+    }
+    echo "  + $f -> $MAIN/$f"
+  else
+    return 1
+  fi
+}
+
+# Warn and continue: a missing seed file is the user's call, not a failure.
+seed_files="$("$CONFIG" list worktree.seed_files)"
+while IFS= read -r f; do
+  [[ -n "$f" ]] || continue
+  link_one "$f" || echo "  ! $f absent from the main checkout, skipped" >&2
+done <<EOF
+$seed_files
+EOF
+
+# Link the first of these that exists; developers keep one name or the other.
+any_of="$("$CONFIG" list worktree.seed_any_of)"
+if [[ -n "$any_of" ]]; then
+  seeded=0
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    if link_one "$f"; then
+      seeded=1
+      break
+    fi
+  done <<EOF
+$any_of
+EOF
+  [[ $seeded -eq 1 ]] || echo "  ! none of worktree.seed_any_of exists in the main checkout" >&2
+fi
+
+# stdin is closed so a command that reads it cannot eat the loop heredoc.
+# Fail loud with the command named: a silent install failure leaves a worktree
+# that looks ready and fails later in a confusing place.
+run_cmd() {
+  echo "  \$ $1"
+  bash -c "$1" </dev/null || {
+    echo "setup: command failed: $1" >&2
+    exit 1
+  }
+}
+
+installs="$("$CONFIG" list worktree.install)"
+if [[ -n "$installs" ]]; then
+  echo "Installing..."
+  while IFS= read -r cmd; do
+    [[ -n "$cmd" ]] || continue
+    run_cmd "$cmd"
+  done <<EOF
+$installs
+EOF
+fi
+
+extra="$("$CONFIG" get worktree.setup)"
+if [[ -n "$extra" ]]; then
+  echo "Extra setup..."
+  run_cmd "$extra"
+fi
+
+echo "Worktree ready: $WT"

@@ -1,0 +1,6 @@
+{"ts":"2026-12-01T10:00:00Z","branch":"feat/x","event":"writer_done","agent":"code-writer","task":"T1","gaps":[],"deviations":["used a flag"]}
+{"ts":"2026-12-01T10:05:00Z","branch":"feat/x","event":"fix_sent","agent":"code-writer","task":"T1","rule":"lld.tree-owner","source":"reviewer","file":"src/a.sh","why":"the reviewer named the owner"}
+{"ts":"2026-12-01T10:06:00Z","branch":"feat/x","event":"fix_sent","agent":"test-writer","task":"T2","rule":"tool:SC2086","source":"check","file":"tests/t.sh"}
+{"ts":"2026-12-01T10:10:00Z","branch":"feat/x","event":"gate","gate":"slice1","item":"slice 1 diff","decision":"accept"}
+{"ts":"2026-12-01T10:11:00Z","branch":"feat/x","event":"gate","gate":"spec","item":"D6 ledger path","decision":"change","why":"use the main checkout root"}
+{"ts":"2026-12-01T10:20:00Z","branch":"feat/x","event":"commit","oid":"0123456789abcdef0123456789abcdef01234567"}
