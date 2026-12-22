@@ -11,6 +11,17 @@
             "async": false
           }
         ]
+      },
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/shared/history-dirs\" record",
+            "shell": "bash",
+            "async": false
+          }
+        ]
       }
     ]
   }

@@ -24,13 +24,14 @@ echo "since=$SINCE cfg=$CFG ledger=${LEDGER:-none}"
 
 - `SINCE` arrives already validated and capped at 30 days by the caller, and the snippet re-checks its shape. Why: a garbage value matches nothing, which looks the same as a quiet fortnight.
 - `ROOT` is the main checkout, not the working directory, and a relative ledger path resolves against it (spec D6). Why: D6 gives the cost: a line written in a removed worktree is lost.
-- `REPO` and `ENC` come from the checkout, never a constant. An empty `ROOT` or `REPO`, or a failed `castor-config`, stops the run with a message, so `ENC` has no empty-case guard. `ENC` is `ROOT` with every non-alphanumeric character replaced by `-`. Why: a non-empty `ROOT` can't encode to an empty `ENC`, and an unset window or path matches nothing, which looks the same as a quiet fortnight. Claude Code truncates a project directory name over 200 characters and appends a hash (verified against the installed binary 2.1.285, `replace(/[^a-zA-Z0-9]/g,"-")` plus a 200-character cap), so no match is possible by name and the snippet stops when `ENC` is longer. Why: an empty match reads like a quiet fortnight. A worktree directory (`$ENC--worktrees-<name>`) can pass 200 characters while `ENC` does not, and is not matched (known limit).
+- `REPO` and `ENC` come from the checkout, never a constant. An empty `ROOT` or `REPO`, or a failed `castor-config`, stops the run with a message, so `ENC` has no empty-case guard. `ENC` is `ROOT` with every non-alphanumeric character replaced by `-`. Why: a non-empty `ROOT` can't encode to an empty `ENC`, and an unset window or path matches nothing, which looks the same as a quiet fortnight. Claude Code truncates a project directory name over 200 characters and appends a hash (verified against the installed binary 2.1.285, `replace(/[^a-zA-Z0-9]/g,"-")` plus a 200-character cap), so no match is possible by name and the snippet stops when `ENC` is longer. Why: an empty match reads like a quiet fortnight. A worktree directory (`$ENC--worktrees-<name>`) can pass 200 characters while `ENC` does not; it is not matched by name and is found only if a session recorded it (known limit).
 - Memories: `*.md` files under `memory/` in each project directory from the next snippet, newer than `$SINCE`, plus `.claude/agent-memory/` when it exists.
-- A project directory matches only when its name is exactly `$ENC` or `$ENC` followed by `--worktrees-`. Never match `$ENC*`. Why: a prefix match also reads a sibling repo whose path starts with this one.
+- A project directory is read only when its name is exactly `$ENC`, its name is `$ENC` followed by `--worktrees-`, or a session in this repo recorded it. Never match `$ENC*`. Why: a prefix match also reads a sibling repo whose path starts with this one.
+- `shared/history-dirs` records each session's project directory in the git common dir at session start. Why: deleting a worktree leaves its project directory, a worktree outside `.worktrees/` is never matched by name, and once it is deleted nothing else links the directory to the repo. A worktree outside `.worktrees/` deleted before any castor session ran in it with this version stays unfindable (known limit). Why: nothing recorded its directory.
 
 ```bash
 . "<run>/env.sh"
-DIRS=$(find -L "$CFG/projects" -mindepth 1 -maxdepth 1 -type d \( -name "$ENC" -o -name "$ENC--worktrees-*" \))
+DIRS=$("${CLAUDE_PLUGIN_ROOT}/shared/history-dirs" list "$CFG/projects" "$ENC") || { echo "history-dirs list failed; its message is above"; exit 1; }
 if [ -n "$DIRS" ]; then printf '%s\n' "$DIRS"; else echo "no Claude project dir for $ENC"; fi
 ```
 - An empty `LEDGER`, or a path where `[ -f "$LEDGER" ]` fails, means the repo keeps none. Print the resolved path, and treat the three ledger metrics as `n/a (no ledger)`. Why: a missing file reads as zero fixes, which would report a perfect first-try pass rate.
@@ -213,7 +214,7 @@ foreach (inputs | select(.isSidechain != true)) as $l ({prev: "", out: null};
   else .out = null end;
   .out | select(. != null))
 EOF2
-DIRS=$(find -L "$CFG/projects" -mindepth 1 -maxdepth 1 -type d \( -name "$ENC" -o -name "$ENC--worktrees-*" \))
+DIRS=$("${CLAUDE_PLUGIN_ROOT}/shared/history-dirs" list "$CFG/projects" "$ENC") || { echo "history-dirs list failed; its message is above"; exit 1; }
 if [ -z "$DIRS" ]; then echo "no Claude project dir for $ENC"; else
   printf '%s\n' "$DIRS" | while IFS= read -r d; do
     for f in "$d"/*.jsonl; do
