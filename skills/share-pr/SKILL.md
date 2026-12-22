@@ -1,6 +1,6 @@
 ---
 name: share-pr
-description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit.
+description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit; castor:commit-and-share-pr does both.
 ---
 
 # share-pr
@@ -63,7 +63,7 @@ Then wait for everything launched.
 
 ## 4. Create
 
-1. Write the title. Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow its format, applied to the branch as a whole. Reuse the commit subject when the branch has one commit.
+1. Write the title. Read `${CLAUDE_PLUGIN_ROOT}/skills/commit/references/commit-message.md` and follow its format, applied to the branch as a whole. Reuse the commit subject when the branch has one commit. Otherwise, for the gitmoji format, Read all of `${CLAUDE_PLUGIN_ROOT}/shared/gitmoji.md` before picking the emoji.
 2. Write the body (see Body).
 3. Open it as a draft, directly, without asking for confirmation. A draft unless the human asked for ready for review; then omit `--draft`.
 
@@ -78,7 +78,7 @@ gh pr create --draft --base <base> --title "$(cat <title-file>)" --body-file <bo
 - **Incremental.** Read `git log --oneline <prev>..HEAD` and `git diff <prev>..HEAD`. Amend the existing body to fold those commits in. Edit only the parts they touched, and keep every section the human wrote.
 - **Full refresh.** Replace the whole body from the writers' output, and keep any section the human added.
 
-Keep the title unless the new commits changed the PR's scope enough to make it wrong. Do not change the draft or ready state.
+Keep the title unless the new commits changed the PR's scope enough to make it wrong; write a new one as in section 4 step 1. Do not change the draft or ready state.
 
 ```bash
 gh pr edit <number> --title "$(cat <title-file>)" --body-file <body-file>

@@ -8,18 +8,21 @@ Take the first source that gives a format:
 
 1. The repo's `CLAUDE.md`, or `.claude/castor/commit.md`, when it states a commit format.
 2. Inference from the repo's own history: `git log -20 --format=%s`. Use the style most of the 20 subjects share; ignore merge and revert subjects.
-3. Conventional Commits.
+3. Gitmoji, in the format below.
 
-Why: the known sources disagree (one uses `[module] :gitmoji:`, another Conventional Commits), so no single format fits every repo (spec D15).
+Why: a repo's own convention wins because its history and tooling already depend on it. Gitmoji is castor's default when a repo has none.
 
-## Style A: `[module] :gitmoji: description`
+## Gitmoji: `[module] :<shortcode>: description`
 
 ```
-[module] :<gitmoji>: <short description>
+[module] :<shortcode>: <short description>
 ```
+
+This is the [gitmoji specification](https://gitmoji.dev/specification)'s `<intention> [scope] <message>` with the scope first, in brackets, which is how castor's repos write it.
 
 - `module` is the area changed, lowercase, with an optional sub-module such as `client/auth`.
-- One gitmoji code, the single most fitting one. Common codes: `:sparkles:` new feature, `:bug:` fix, `:recycle:` refactor, `:wrench:` config or tooling, `:white_check_mark:` tests, `:memo:` docs, `:fire:` removal, `:lock:` security, `:rocket:` performance, `:package:` dependencies.
+- One emoji from `shared/gitmoji.md` at the plugin root (`../../../shared/gitmoji.md` from this file). Read the whole file before choosing; do not search it for the code you already have in mind. Why: a search hides a better fit, and a meaning recalled from memory is often wrong: `:rocket:` is deploying, not performance.
+- Write it in the `:<shortcode>:` form, not as the emoji character. Why: a shortcode can be typed and searched in any terminal, and GitHub renders it.
 - Imperative mood, lowercase, no period, under 72 characters in all.
 
 ```
@@ -28,7 +31,19 @@ Why: the known sources disagree (one uses `[module] :gitmoji:`, another Conventi
 [scripts] :wrench: move .nvmrc to repo root
 ```
 
-## Style B: Conventional Commits
+## Choosing the emoji
+
+When more than one fits, go down this list and stop at the first that decides:
+
+1. A change that breaks callers takes `:boom:`. Why: a reader must not miss a break.
+2. Pick by why the change was made, not by which files it touched. A bug fix that adds a test is `:bug:`, not `:white_check_mark:`. Why: the emoji states the intent, and the files are already in the diff.
+3. Take the most specific meaning over the general one: `:ambulance:` over `:bug:` for a critical hotfix, `:coffin:` over `:fire:` for dead code, `:pencil2:` over `:bug:` for a typo. Why: the general one drops information the list can carry.
+
+A PR title takes the emoji of the PR's main purpose, the reason the branch exists, and the module that purpose changed. It is not the latest commit's emoji or the most frequent one, and supporting commits (tests, docs, review fixes, a version bump) do not change it. Why: the title is what the merge history keeps.
+
+## Conventional Commits
+
+Use this only when precedence step 1 or 2 gives it.
 
 ```
 type: description
@@ -43,7 +58,7 @@ fix: resolve memory leak in data processor
 chore: update dependencies
 ```
 
-## Both styles
+## All formats
 
 - No attribution: no `Co-Authored-By` or any other trailer.
 - One concern per commit. When the diff spans several, split it into focused commits.
