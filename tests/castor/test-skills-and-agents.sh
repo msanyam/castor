@@ -755,6 +755,22 @@ else
   fail "commit does not run git commit when writing the message fails"
 fi
 
+# share-pr writes its title and body the same way. Why: after a failed write,
+# `gh` would open or edit the PR with a missing title or description.
+SHARE_SKILL="$REPO_ROOT/skills/share-pr/SKILL.md"
+if [ -f "$SHARE_SKILL" ] \
+    && line_has_all "$SHARE_SKILL" '`mktemp -d`' '<dir>/title' '<dir>/body.md'; then
+  pass "share-pr writes its title and body to new files inside a mktemp -d directory"
+else
+  fail "share-pr writes its title and body to new files inside a mktemp -d directory"
+fi
+if [ -f "$SHARE_SKILL" ] \
+    && line_has_all "$SHARE_SKILL" 'If either Write fails' 'do not run `gh pr create` or `gh pr edit`' 'Why:'; then
+  pass "share-pr does not run gh when writing the title or body fails"
+else
+  fail "share-pr does not run gh when writing the title or body fails"
+fi
+
 # --- absence checks: every path the Phase 7 cut deletes stays deleted ----
 # docs/castor/specs/2026-12-01-phases-4-7.md `### 4.11 Phase 7 keep/delete` marks each of these delete.
 for rel in \

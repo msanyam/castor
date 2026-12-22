@@ -88,7 +88,7 @@ Print the PR URL and say the PR was updated.
 
 ## Body
 
-Run `mktemp` twice, for a body file and a title file, then write each into its file with the Write tool. Pass them with `--body-file` and `--title "$(cat <title-file>)"`. Remove both files after `gh` returns, success or not. Never put the body or the title in a shell argument. Why: the body holds backticks, `$` and code fences from the LLD, and the title comes from commit and diff text, so shell interpolation corrupts them, or runs that text as commands.
+Make one directory with `mktemp -d`, then write the title to `<dir>/title` (`<title-file>`) and the body to `<dir>/body.md` (`<body-file>`) with the Write tool. Why: Write refuses to overwrite a file it has not read, so a file that `mktemp` creates first makes the write fail. If either Write fails, stop, report it and say the branch is already pushed; do not run `gh pr create` or `gh pr edit`. Why: the PR would open or change with a missing title or description. Pass them with `--body-file` and `--title "$(cat <title-file>)"`. After `gh` returns, success or not, `rm` both files and `rmdir` the directory. Never put the body or the title in a shell argument. Why: the body holds backticks, `$` and code fences from the LLD, and the title comes from commit and diff text, so shell interpolation corrupts them, or runs that text as commands.
 
 Sections, in this order:
 
