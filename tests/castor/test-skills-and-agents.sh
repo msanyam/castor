@@ -825,6 +825,79 @@ else
   fail "share-pr does not run gh when writing the title or body fails"
 fi
 
+# --- skill snippets run the same in bash and zsh ----------------------------
+# A skill's snippet runs in the user's own shell. Why: zsh ties `path` to PATH,
+# so `w=${path:-.}` gave git every PATH entry as its folder, and `path=...`
+# left the next line unable to find git.
+
+# snippet_with <file> <text>: the first ```bash block that contains <text>.
+snippet_with() {
+  awk -v want="$2" '
+    /^[[:space:]]*```bash$/ { b=1; block=""; next }
+    b && /^[[:space:]]*```$/ { b=0; if (index(block, want)) { printf "%s", block; exit } next }
+    b { block = block $0 "\n" }' "$1"
+}
+
+# new_repo <dir> <branch>: one commit on <branch> and one untracked <branch>.txt.
+new_repo() {
+  git init -q "$1"
+  git -C "$1" symbolic-ref HEAD "refs/heads/$2"
+  git -C "$1" -c user.name=test -c user.email=test@example.invalid -c core.hooksPath=/dev/null \
+    commit -q --no-verify --no-gpg-sign --allow-empty -m init
+  echo "$2 content" >"$1/$2.txt"
+}
+
+recon="$(snippet_with "$COMMIT_SKILL" 'rev-parse --abbrev-ref HEAD')"
+worktree_add="$(snippet_with "$REPO_ROOT/skills/using-git-worktrees/SKILL.md" 'git worktree add')"
+# The line the skill says to put first when a path was given; the run below uses it.
+if line_has_all "$COMMIT_SKILL" 'Recon in one call' "worktree='<path>'"; then
+  pass "commit says how to hand its recon snippet the path"
+else
+  fail "commit says how to hand its recon snippet the path"
+fi
+
+snippets="$(mktemp -d)"
+new_repo "$snippets/here" here-branch
+new_repo "$snippets/other dir" other-branch
+for shell in "bash --norc" "zsh -f"; do
+  sh_name="${shell%% *}"
+  if ! command -v "$sh_name" >/dev/null 2>&1; then
+    echo "  [SKIP] skill snippets in $sh_name: not installed"
+    continue
+  fi
+
+  for case_name in without with; do
+    if [ "$case_name" = with ]; then
+      script="worktree='$snippets/other dir'"$'\n'"$recon"
+      want=other-branch
+    else
+      script="$recon"
+      want=here-branch
+    fi
+    out="$(cd "$snippets/here" && env -u worktree $shell -c "$script" 2>"$snippets/err")"
+    if [ -n "$recon" ] && [ ! -s "$snippets/err" ] \
+        && [ "$(printf '%s\n' "$out" | head -n 1)" = "$want" ] \
+        && printf '%s\n' "$out" | grep -qF "=== $want.txt (" \
+        && printf '%s\n' "$out" | grep -qF "$want content"; then
+      pass "commit recon in $sh_name reads the right repo $case_name a path"
+    else
+      fail "commit recon in $sh_name reads the right repo $case_name a path"
+      { printf '%s\n' "$out" | head -n 3; head -n 3 "$snippets/err"; } | cut -c1-160 | sed 's/^/    /'
+    fi
+  done
+
+  new_repo "$snippets/wt-$sh_name" main
+  script="LOCATION=.worktrees; BRANCH_NAME=feature"$'\n'"$worktree_add"$'\n'"git rev-parse --abbrev-ref HEAD"
+  out="$(cd "$snippets/wt-$sh_name" && $shell -c "$script" 2>"$snippets/err")"
+  if [ -n "$worktree_add" ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = feature ]; then
+    pass "using-git-worktrees snippet in $sh_name creates the worktree and can still run git"
+  else
+    fail "using-git-worktrees snippet in $sh_name creates the worktree and can still run git"
+    head -n 3 "$snippets/err" | cut -c1-160 | sed 's/^/    /'
+  fi
+done
+rm -rf "$snippets"
+
 # --- absence checks: every path the Phase 7 cut deletes stays deleted ----
 # docs/castor/specs/2026-12-01-phases-4-7.md `### 4.11 Phase 7 keep/delete` marks each of these delete.
 for rel in \
