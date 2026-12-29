@@ -31,7 +31,7 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `castor:using-castor` | The bootstrap that teaches the session to find and use skills. |
 | `castor:castor-init` | A repo has no `.claude/castor.yaml` yet, or you want to create or regenerate it. |
 | `castor:commit` | Commit changes only; it does not push or open a PR. |
-| `castor:share-pr` | The work is done and you want a pull request opened or refreshed for the current branch; it does not commit. |
+| `castor:share-pr` | The work is done and you want a pull request opened or refreshed for the current branch; it does not commit. For work split across several PRs, it also keeps a task checklist in the PR body; after merges, ask "refresh the task checklist" to update the ticks. |
 | `castor:commit-and-share-pr` | `/castor:commit-and-share-pr`: commit, then open or refresh the pull request. It runs the two skills above, stops if the commit fails, and never merges. |
 | `castor:worktree` | `/castor:worktree`: create a project worktree under `.worktrees/` seeded with the gitignored files and dependencies named in `.claude/castor.yaml`, or re-seed one. |
 | `castor:code-review` | `/castor:code-review`: a local review of the current checkout's changes against the base branch, printed in the terminal. |

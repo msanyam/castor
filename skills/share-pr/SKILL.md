@@ -1,6 +1,6 @@
 ---
 name: share-pr
-description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit; castor:commit-and-share-pr does both.
+description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit; castor:commit-and-share-pr does both. Also adds or refreshes a PR's task checklist.
 ---
 
 # share-pr
@@ -86,6 +86,12 @@ gh pr edit <number> --title "$(cat <title-file>)" --body-file <body-file>
 
 Print the PR URL and say the PR was updated.
 
+## Task checklist
+
+After create or update, or to add or refresh the list, Read `${CLAUDE_PLUGIN_ROOT}/shared/task-checklist.md` and follow it. Why: it needs the PR. For the latter, skip sections 1-5 and "Not done", and push nothing. Why: the PR may need no edit, and nobody asked for a push.
+
+In a body rewrite, keep the `castor-tasks:start` to `castor-tasks:end` block. Why: it holds the task record.
+
 ## Body
 
 Make one directory with `mktemp -d`, then write the title to `<dir>/title` (`<title-file>`) and the body to `<dir>/body.md` (`<body-file>`) with the Write tool. Why: Write refuses to overwrite a file it has not read, so a file that `mktemp` creates first makes the write fail. If either Write fails, stop, report it and say the branch is already pushed; do not run `gh pr create` or `gh pr edit`. Why: the PR would open or change with a missing title or description. Pass them with `--body-file` and `--title "$(cat <title-file>)"`. After `gh` returns, success or not, `rm` both files and `rmdir` the directory. Never put the body or the title in a shell argument. Why: the body holds backticks, `$` and code fences from the LLD, and the title comes from commit and diff text, so shell interpolation corrupts them, or runs that text as commands.
@@ -125,4 +131,4 @@ Sections, in this order:
 
 ## Reporting
 
-Report the PR URL, whether it was created or updated, and any section marked not generated. If the diff covers unrelated concerns, flag it instead of bundling it into one description.
+Report the PR URL, whether it was created or updated, any section marked not generated, and what the task checklist did. If the diff covers unrelated concerns, flag it instead of bundling it into one description.

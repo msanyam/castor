@@ -323,6 +323,30 @@ for rel in $RUBRICS; do
   fi
 done
 
+# share-pr points to the task checklist procedure, which runs pr-checklist. Why: a
+# renamed file would silently drop the checklist.
+SHARE_PR="$REPO_ROOT/skills/share-pr/SKILL.md"
+if [ -f "$SHARE_PR" ] && grep -qF 'shared/task-checklist.md' "$SHARE_PR" \
+    && [ -f "$REPO_ROOT/shared/task-checklist.md" ] \
+    && [ -f "$REPO_ROOT/shared/pr-checklist" ] && [ -x "$REPO_ROOT/shared/pr-checklist" ]; then
+  pass "skills/share-pr/SKILL.md points to shared/task-checklist.md, and shared/pr-checklist is executable"
+else
+  fail "skills/share-pr/SKILL.md points to shared/task-checklist.md, and shared/pr-checklist is executable"
+fi
+
+# The checklist procedure keeps its background-agent rules: add and refresh push
+# nothing, and a subagent returns its report. Why: PR #8 runs share-pr in a
+# background agent, and no script test reads this prose, so dropping either rule
+# would go unnoticed.
+TASK_CHECKLIST="$REPO_ROOT/shared/task-checklist.md"
+for phrase in 'pushes nothing' 'result it returns'; do
+  if [ -f "$TASK_CHECKLIST" ] && grep -qF "$phrase" "$TASK_CHECKLIST"; then
+    pass "shared/task-checklist.md contains '$phrase'"
+  else
+    fail "shared/task-checklist.md contains '$phrase'"
+  fi
+done
+
 # lld-reviewer reads the shared rubric and holds no item lines of its own (D4).
 if [ -f "$LLD" ]; then
   if grep -qF 'shared/lld-rubric.md' "$LLD"; then
