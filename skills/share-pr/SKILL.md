@@ -63,7 +63,7 @@ Then wait for everything launched.
 - **The push failed.** Stop and report it. Do not call `gh`. Why: the branch is not on the remote, so `gh` would describe the wrong commits.
 - **The push was rejected as non-fast-forward.** Report it and stop. Never force-push.
 - **A hook rejected the push.** Read every failure before fixing any. Land the fix as a new commit through `castor:commit`, then run this skill again. Why: each retry restarts the hook suite from the first hook.
-- **A writer returned BLOCKED, NEEDS_CONTEXT or nothing.** Put `## <Section>: not generated (<writer> failed)` in its place in the body. Do not write that section yourself.
+- **A writer returned BLOCKED, NEEDS_CONTEXT or nothing.** Put `## <Section>: not generated (<writer> failed)` in its place in the body. Do not write that section yourself. On an update, keep the section the PR body already has and report it as not refreshed. Why: a full refresh would otherwise replace a good section on a live PR with a failure line.
 
 ## 4. Create
 
@@ -130,4 +130,4 @@ Sections, in this order:
 
 ## Reporting
 
-Report the PR URL, whether it was created or updated, and any section marked not generated. If the diff covers unrelated concerns, flag it instead of bundling it into one description.
+Report the PR URL, whether it was created or updated, and any section marked not generated or kept as not refreshed. If the diff covers unrelated concerns, flag it instead of bundling it into one description.

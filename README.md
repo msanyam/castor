@@ -56,7 +56,7 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 
 **Commit subjects and PR titles** follow [gitmoji](https://gitmoji.dev), for example `[client] :sparkles: add credit balance indicator to header`. A repo's written rules win: a commit-lint config, `.claude/castor/commit.md`, `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md` that states a format. Without one it is gitmoji, whatever past commits look like. The rules are in [commit-message.md](skills/commit/references/commit-message.md) and the emoji list in [shared/gitmoji.md](shared/gitmoji.md).
 
-**Checks:** castor runs no tests or lint to gate a commit, push or merge. The repo's git hooks decide what runs and when, so a repo without hooks gets no local check. A `verify:` key left in `.claude/castor.yaml` is ignored.
+**Checks:** `castor:commit`, `castor:share-pr` and `castor:finishing-a-development-branch` run no tests or lint to gate a commit, push or merge. The repo's git hooks decide what runs and when, so a repo without hooks gets no local check there. The build skills still run tests while they work. A `verify:` key left in `.claude/castor.yaml` is ignored.
 
 **Diagnosis:** `/castor:diagnose-castor` explains why a castor session went wrong (repeated work, ignored plans, a skill that did not fire, cost) and can build a bug report for the maintainers.
 

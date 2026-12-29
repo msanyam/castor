@@ -9,17 +9,21 @@ description: Use when implementation is complete and you need to decide how to i
 
 **Core principle:** Detect environment → Present options → Execute choice → Clean up.
 
-Castor only orchestrates: run no tests or checks to gate a merge or a push. The repo's git hooks and CI decide what runs and when. Why: a gate run from here runs the repo's checks twice, or at a time the repo did not choose.
-
 **Announce at start:** "I'm using the finishing-a-development-branch skill to complete this work."
 
-## Step 1: Detect Environment
+## Step 1: No Checks Here
+
+Castor only orchestrates: run no tests or checks to gate a merge or a push. The repo's git hooks and CI decide what runs and when. Why: a gate run from here runs the repo's checks twice, or at a time the repo did not choose.
+
+Continue to Step 2.
+
+## Step 2: Detect Environment
 
 ```bash
 GIT_DIR=$(cd "$(git rev-parse --git-dir)" 2>/dev/null && pwd -P)
 GIT_COMMON=$(cd "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd -P)
-# Capture now, while still inside the workspace — Step 4 changes directory
-# before cleanup (Step 5) needs this value
+# Capture now, while still inside the workspace — Step 5 changes directory
+# before cleanup (Step 6) needs this value
 WORKTREE_PATH=$(git rev-parse --show-toplevel)
 ```
 
@@ -28,17 +32,17 @@ This determines which menu to show and how cleanup works:
 | State | Menu | Cleanup |
 |-------|------|---------|
 | `GIT_DIR == GIT_COMMON` (normal repo) | Standard 3 options | No worktree to clean up |
-| `GIT_DIR != GIT_COMMON`, named branch | Standard 3 options | Provenance-based (see Step 5) |
+| `GIT_DIR != GIT_COMMON`, named branch | Standard 3 options | Provenance-based (see Step 6) |
 | `GIT_DIR != GIT_COMMON`, detached HEAD | Reduced 2 options (no merge) | Externally managed — leave in place |
 
-## Step 2: Determine Base Branch
+## Step 3: Determine Base Branch
 
 The base branch is whatever this work forked from — usually named in the
 plan, the conversation, or the branch's upstream. If it is not already
 known, ask: "This branch split from <your best guess> - is that correct?"
 Confirm before merging: merging into the wrong base is expensive to undo.
 
-## Step 3: Present Options
+## Step 4: Present Options
 
 **Normal repo and named-branch worktree — present exactly these 3 options:**
 
@@ -69,7 +73,7 @@ human partner explicitly asking for it (see "If your human partner asks to
 discard the work" below). Wait for their answer; the integration decision
 is theirs.
 
-## Step 4: Execute Choice
+## Step 5: Execute Choice
 
 ### Option 1: Merge Locally
 
@@ -88,7 +92,7 @@ If the merge fails (a conflict or a git hook): stop, leave the worktree and
 branch in place, and report it. Nothing has been pushed, so it is local and
 recoverable.
 
-Once the merge succeeds: clean up the worktree (Step 5), then delete the
+Once the merge succeeds: clean up the worktree (Step 6), then delete the
 branch:
 
 ```bash
@@ -135,19 +139,19 @@ MAIN_ROOT=$(git -C "$(git rev-parse --git-common-dir)/.." rev-parse --show-tople
 cd "$MAIN_ROOT"
 ```
 
-Then clean up the worktree (Step 5) and force-delete the branch:
+Then clean up the worktree (Step 6) and force-delete the branch:
 
 ```bash
 git branch -D <feature-branch>
 ```
 
-## Step 5: Cleanup Workspace
+## Step 6: Cleanup Workspace
 
 **Runs for Option 1 and confirmed discards.** Options 2 and 3 always
 preserve the worktree. Both callers have already changed directory to the
 main repo root — worktree removal must run from outside the worktree —
 and use the `GIT_DIR`/`GIT_COMMON`/`WORKTREE_PATH` values captured in
-Step 1, from before that directory change.
+Step 2, from before that directory change.
 
 **If `GIT_DIR == GIT_COMMON`:** Normal repo, no worktree to clean up. Done.
 

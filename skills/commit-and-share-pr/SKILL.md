@@ -7,7 +7,7 @@ description: Use when the user asks in one go to commit and open or update a pul
 
 Runs `castor:commit`, then `castor:share-pr`. The main thread invokes each with the Skill tool and follows it as written. Do not do their steps from memory. Why: a later change to either skill then carries over here.
 
-Each skill hands its work to the background. Wait for the chore's report before the next step, and go on only after `DONE`. Why: the next step needs the commit, which may not exist until the report.
+Each skill hands its work to the background. Wait for the chore's report before the next step. Why: the next step needs the commit, which may not exist until the report.
 
 Running this skill is the user asking for both the commit and the PR, so do not ask again between them. Never merge the PR or turn on auto-merge. Why: the user asked for a PR, and the merge stays theirs.
 
@@ -15,8 +15,8 @@ Running this skill is the user asking for both the commit and the PR, so do not 
 
 1. **Look for something to commit.** Run `git status --porcelain` and `git rev-parse HEAD`, and keep the sha as `before`. On a non-zero exit from either, stop and show its stderr. Why: a failed status reads as a clean tree, and the branch would ship without the work.
    - Status printed nothing: say there is nothing to commit and go to step 3. `castor:share-pr` decides what the branch needs: a new PR, an update, or a stop when nothing is ahead of the base.
-2. **Commit.** Invoke `castor:commit`, once per part when the work is split into several commits. When the user's request leaves changes out, say at dispatch that the PR is held. Why: the user should not learn late that no PR is coming. Go on only when both hold:
-   - it finished with no failed check and no stop of any kind, and
+2. **Commit.** Invoke `castor:commit`, once per part when the work is split into several commits. When the user's request leaves changes out, say at dispatch that no PR will be opened while those changes remain. Why: the user should not wait for a PR that is not coming. Go on only when both hold:
+   - it finished with no failed check and no stop of any kind (from a chore, a `DONE` report), and
    - `git rev-parse HEAD` now differs from `before`.
 
    A hook rejection that `castor:commit` fixed and then committed counts as success. Otherwise report its reason and stop: no push, no PR. Why: a push after a failed commit publishes a branch that is missing the work, or that a hook rejected. If a commit was made before the stop, say it is local only.
