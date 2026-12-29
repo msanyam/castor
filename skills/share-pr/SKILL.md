@@ -11,6 +11,10 @@ Prefer this skill when the work is done and the human wants a PR. `finishing-a-d
 
 **Not done until `gh pr create` or `gh pr edit` has run and succeeded.** If `gh` fails, report its error and stop. Why: the source skill found that writing the design text has zero effect on the PR by itself.
 
+## Run it in the background
+
+In the main thread, read `${CLAUDE_PLUGIN_ROOT}/shared/background-chore.md` and follow it instead of the steps below. Run the steps here when this thread is `castor:chore-runner`, there is no `Agent` tool, or the user asks for it here. Why: the main thread should spend only a few lines on a chore.
+
 ## 1. Preconditions
 
 Run in parallel:
@@ -59,7 +63,7 @@ Then wait for everything launched.
 - **The push failed.** Stop and report it. Do not call `gh`. Why: the branch is not on the remote, so `gh` would describe the wrong commits.
 - **The push was rejected as non-fast-forward.** Report it and stop. Never force-push.
 - **A hook rejected the push.** Read every failure before fixing any. Land the fix as a new commit through `castor:commit`, then run this skill again. Why: each retry restarts the hook suite from the first hook.
-- **A writer returned BLOCKED, NEEDS_CONTEXT or nothing.** Put `## <Section>: not generated (<writer> failed)` in its place in the body. Do not write that section yourself.
+- **A writer returned BLOCKED, NEEDS_CONTEXT or nothing.** Put `## <Section>: not generated (<writer> failed)` in its place in the body. Do not write that section yourself. On an update, keep the section the PR body already has and report it as not refreshed. Why: a full refresh would otherwise replace a good section on a live PR with a failure line.
 
 ## 4. Create
 
@@ -126,4 +130,4 @@ Sections, in this order:
 
 ## Reporting
 
-Report the PR URL, whether it was created or updated, and any section marked not generated. If the diff covers unrelated concerns, flag it instead of bundling it into one description.
+Report the PR URL, whether it was created or updated, and any section marked not generated or kept as not refreshed. If the diff covers unrelated concerns, flag it instead of bundling it into one description.

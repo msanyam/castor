@@ -30,14 +30,14 @@ AGENT_BYTES_MAX=16384
 # Agents allowed Write/Edit (WRITE_AGENTS) or Agent (ORCHESTRATORS); every other
 # agent must have neither. Why: a reviewer that can edit or spawn can change what
 # it judges.
-WRITE_AGENTS="test-writer code-writer agents-improver"
-ORCHESTRATORS="work-manager code-reviewer agents-improver"
+WRITE_AGENTS="test-writer code-writer agents-improver chore-runner"
+ORCHESTRATORS="work-manager code-reviewer agents-improver chore-runner"
 # Agents that must name their own convention file within the first 20 body
 # lines. Later slices append lld-reviewer, lld-writer and the rest.
 # Why: each agent reads .claude/castor/<agent>.md first (for example
 # `agents/lld-reviewer.md` `## Before reviewing`), so a repo can add per-agent
 # conventions without editing the plugin.
-CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver"
+CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver chore-runner"
 # Paths that must stay free of local paths and emails; absent paths are skipped.
 # Why: the repo is public.
 LEAK_PATHS="skills/implement-feature skills/spec-review skills/castor-init skills/worktree skills/code-review skills/pr-review skills/commit skills/share-pr skills/commit-and-share-pr skills/resolve-pr-comments skills/improve-agents agents shared docs/contract.md docs/migration.md tests/castor/fixtures"
@@ -81,6 +81,37 @@ leak_check() {
     fail "$label (grep error, rc=$rc)"
     printf '%s\n' "$out" | head -10 | sed 's/^/    /'
   fi
+}
+
+# check <label> <command...>: pass when the command succeeds. The label is written
+# once, so the pass and fail messages cannot drift apart.
+check() {
+  local label="$1"
+  shift
+  if "$@"; then
+    pass "$label"
+  else
+    fail "$label"
+  fi
+}
+
+# absent_check <label> <ERE> <file...>: case-insensitive; pass only on grep rc 1,
+# as in leak_check. Why: `if hits=$(grep ...)` reads rc 2 (a missing or unreadable
+# file) as no match, so a renamed file would pass its own absence check.
+absent_check() {
+  local label="$1" re="$2" out rc
+  shift 2
+  out="$(grep -niE -- "$re" "$@" /dev/null 2>&1)"
+  rc=$?
+  if [ "$rc" -eq 1 ]; then
+    pass "$label"
+    return
+  elif [ "$rc" -eq 0 ]; then
+    fail "$label"
+  else
+    fail "$label (grep error, rc=$rc)"
+  fi
+  printf '%s\n' "$out" | sed "s|$REPO_ROOT/||" | head -10 | cut -c1-120 | sed 's/^/      /'
 }
 
 echo "castor skills and agents structure"
@@ -900,6 +931,261 @@ else
   fail "share-pr does not run gh when writing the title or body fails"
 fi
 
+# --- background chores: the agent, the handoff doc, the skill pointer -----
+# docs/castor/specs/2026-12-28-background-chores-design.md. The feature is prose,
+# so no test runs it. Why: these checks are all that stops a later edit from
+# silently dropping a safety line.
+CHORE_AGENT="$AGENTS_DIR/chore-runner.md"
+CHORE_DOC="$REPO_ROOT/shared/background-chore.md"
+
+# Why: without `background: true` the chore blocks the main thread.
+if [ -f "$CHORE_AGENT" ] \
+    && frontmatter_of "$CHORE_AGENT" | grep -qE '^background:[ ]*true[ ]*$'; then
+  pass "agents/chore-runner.md frontmatter has background: true"
+else
+  fail "agents/chore-runner.md frontmatter has background: true"
+fi
+
+# WRITE_AGENTS accepts Write or Edit, so Edit is ruled out here. Why: the chore
+# writes message files and must never change a source file.
+chore_tools=""
+[ -f "$CHORE_AGENT" ] && chore_tools="$(fm_value "$(frontmatter_of "$CHORE_AGENT")" tools)"
+if [ -n "$chore_tools" ] \
+    && ! printf '%s' "$chore_tools" | grep -qE '(^|[^A-Za-z])Edit([^A-Za-z]|$)'; then
+  pass "agents/chore-runner.md tools does not include Edit"
+else
+  fail "agents/chore-runner.md tools does not include Edit (tools: ${chore_tools:-none})"
+fi
+
+# Why: nobody watches a background agent's calls, so a denial must end the chore.
+if [ -f "$CHORE_AGENT" ] \
+    && line_has_all "$CHORE_AGENT" 'denied, rejected or unanswered' 'BLOCKED' 'Why:'; then
+  pass "agents/chore-runner.md ends a denied permission as BLOCKED"
+else
+  fail "agents/chore-runner.md ends a denied permission as BLOCKED"
+fi
+
+# Why: without the frozen check the commit can hold content staged after dispatch.
+# `Frozen check` is a token because the retry check line holds the other four too, so
+# without it that line covers for a deleted frozen check.
+if [ -f "$CHORE_AGENT" ] \
+    && line_has_all "$CHORE_AGENT" 'Frozen check' 'git branch --show-current' \
+         'git rev-parse HEAD' 'git write-tree' 'Why:'; then
+  pass "agents/chore-runner.md has the frozen check of branch, HEAD and tree"
+else
+  fail "agents/chore-runner.md has the frozen check of branch, HEAD and tree"
+fi
+
+# Why: a source change made to get past a hook is one the user never saw.
+if [ -f "$CHORE_AGENT" ] \
+    && line_has_all "$CHORE_AGENT" 'Never edit a source file' 'Why:'; then
+  pass "agents/chore-runner.md says never to edit a source file"
+else
+  fail "agents/chore-runner.md says never to edit a source file"
+fi
+
+for heading in '## Before dispatch' '## Brief' '## While a chore runs' '## When it returns'; do
+  if [ -f "$CHORE_DOC" ] && grep -qxF "$heading" "$CHORE_DOC"; then
+    pass "shared/background-chore.md has the '$heading' heading"
+  else
+    fail "shared/background-chore.md has the '$heading' heading"
+  fi
+done
+
+# The hold rules. Why: the chore commits in the live worktree, so a stage, commit,
+# switch or file change by the main thread changes what the chore works on.
+if [ -f "$CHORE_DOC" ] \
+    && section_line_has_all "$CHORE_DOC" '## While a chore runs' \
+         'does not stage, commit or switch branches'; then
+  pass "shared/background-chore.md holds staging, commits and branch switches while a chore runs"
+else
+  fail "shared/background-chore.md holds staging, commits and branch switches while a chore runs"
+fi
+if [ -f "$CHORE_DOC" ] \
+    && section_line_has_all "$CHORE_DOC" '## While a chore runs' \
+         'does not change files in this worktree' 'Why:'; then
+  pass "shared/background-chore.md holds file changes in this worktree while a commit runs"
+else
+  fail "shared/background-chore.md holds file changes in this worktree while a commit runs"
+fi
+if [ -f "$CHORE_DOC" ] \
+    && section_line_has_all "$CHORE_DOC" '## While a chore runs' 'edit other worktrees'; then
+  pass "shared/background-chore.md leaves other worktrees editable"
+else
+  fail "shared/background-chore.md leaves other worktrees editable"
+fi
+
+# Why: the agent returns NEEDS_INPUT without `asked`, and checks the index against `tree`.
+# `asked: "` pins the template line; the prose below it also says `asked:`.
+# Why for the rest: without `do=` the agent does nothing, without `branch=` and
+# `head=` it has nothing to check the worktree against, without `base=` the PR has
+# no target, and without `prev=` an update cannot tell which commits are new.
+for token in 'asked: "' 'tree=' 'do=' 'branch=' 'head=' 'base=' 'prev='; do
+  if [ -f "$CHORE_DOC" ] && section_line_has_all "$CHORE_DOC" '## Brief' "$token"; then
+    pass "shared/background-chore.md ## Brief holds $token"
+  else
+    fail "shared/background-chore.md ## Brief holds $token"
+  fi
+done
+
+# Each pointer must sit above its skill's steps. Why: a model that reaches the steps
+# first runs them in the main thread. The heading is required, so a renamed heading
+# cannot turn this into a whole-file search.
+for pair in 'commit:## Steps' 'share-pr:## 1. Preconditions'; do
+  name="${pair%%:*}"
+  heading="${pair#*:}"
+  skill_md="$REPO_ROOT/skills/$name/SKILL.md"
+  if [ -f "$skill_md" ] && grep -qxF "$heading" "$skill_md" \
+      && line_has_all <(awk -v heading="$heading" '$0 == heading { exit } { print }' "$skill_md") \
+           'shared/background-chore.md' 'castor:chore-runner'; then
+    pass "skills/$name points to shared/background-chore.md and castor:chore-runner above $heading"
+  else
+    fail "skills/$name points to shared/background-chore.md and castor:chore-runner above $heading"
+  fi
+done
+
+# --- background chores: safety lines ----------------------------------------
+# One check per line, each anchored on words only that line holds, so another line
+# cannot cover for a deleted one.
+
+# has_line <file> <line>: the file holds exactly this line.
+has_line() {
+  grep -qxF -- "$2" "$1"
+}
+
+# line_starts <file> <prefix>: some line of the file starts with <prefix>.
+line_starts() {
+  awk -v prefix="$2" 'index($0, prefix) == 1 { found = 1; exit }
+    END { exit found ? 0 : 1 }' "$1"
+}
+
+# Why: a hook can rewrite files, `git add` them and exit 0, and without this bullet
+# nothing looks at what the commit holds.
+check 'agents/chore-runner.md compares every successful commit with the frozen tree' \
+  line_has_all "$CHORE_AGENT" 'After any successful `git commit`' \
+  'compare the commit with the brief' 'Why:'
+# Why: without the verdict, a commit holding more than the user asked for reads as
+# DONE and the next step pushes it.
+check 'agents/chore-runner.md returns FAILED for a commit holding more than was frozen' \
+  line_has_all "$CHORE_AGENT" 'Any file outside `staged`' 'one in `dirty0`' '`FAILED`' 'Why:'
+# Why: a reset or amend run unwatched can destroy work the user wants to keep.
+check 'agents/chore-runner.md never undoes a commit' \
+  line_has_all "$CHORE_AGENT" 'Never undo the commit' 'no `reset`' 'no `--amend`' 'Why:'
+# Why: an open retry loop commits changes the user has not seen.
+check 'agents/chore-runner.md retries a rejected commit once only' \
+  line_has_all "$CHORE_AGENT" 'once more' 'Rejected again: `FAILED`' 'Why:'
+# Why: without the retry check the second commit can take in content that was never
+# frozen.
+check 'agents/chore-runner.md checks branch, HEAD and index before the retry' \
+  line_has_all "$CHORE_AGENT" '**Retry check:**' 'git rev-parse HEAD' \
+  'tree comparison against the index' 'only the rewritten staged files' 'Why:'
+# Why: a hook can rewrite a file, `git add` it and then fail, and the user's next
+# commit would hold content they never saw.
+check 'agents/chore-runner.md names files changed in the index before a FAILED' \
+  line_has_all "$CHORE_AGENT" 'Before returning any `FAILED`' \
+  'run the tree comparison against the index' 'changed in the index' 'Why:'
+# Why: a second push from the chore goes around the user's view of the first.
+check 'agents/chore-runner.md never pushes in the share-pr chore' \
+  line_has_all "$CHORE_AGENT" 'Section 3' 'Never push' 'Why:'
+# Why: a commit or branch switch during the chore would put the wrong title and
+# body on a PR; "first" keeps the check from stopping the edit that adds the link.
+check 'agents/chore-runner.md checks branch and HEAD before the first gh write' \
+  line_has_all "$CHORE_AGENT" 'Frozen check for the PR' \
+  'just before the first `gh pr create` or `gh pr edit`' '`FAILED` with no `gh` write' 'Why:'
+# Why: each of these changes the index or the working tree, which are the user's.
+check 'agents/chore-runner.md bans add, unstage, restore, checkout, stash and reset' \
+  line_has_all "$CHORE_AGENT" 'Never `git add` except to re-add the staged files a hook rewrote' \
+  'never unstage' '`git restore`' '`checkout`' '`stash`' '`reset`' 'Why:'
+# Why: a kill during a slow post-commit hook leaves the commit behind, and a retry
+# or a "none" report would be wrong.
+check 'agents/chore-runner.md reads HEAD after a failed or killed commit' \
+  line_has_all "$CHORE_AGENT" 'exits non-zero or is killed' 'git rev-parse HEAD' \
+  'the commit exists' 'make no retry' '`FAILED`' 'Why:'
+# Why: a hook killed mid-run can leave the user's unstaged changes only in its
+# stash patch, and unnamed they look lost.
+check 'agents/chore-runner.md names dirty0 files that lost their unstaged changes' \
+  line_has_all "$CHORE_AGENT" 'each file in `dirty0`' 'no longer lists' 'stash patch path' 'Why:'
+# Why: a diff that failed prints no names, which reads as a match.
+check 'agents/chore-runner.md treats a failed tree comparison as FAILED' \
+  line_has_all "$CHORE_AGENT" '**tree comparison**' \
+  'A non-zero exit or a `fatal:` line is `FAILED`' 'Why:'
+# Why: a PR the chore wrote to and then failed on would otherwise go unreported.
+check 'agents/chore-runner.md names the commit and the PR whatever the status' \
+  line_has_all "$CHORE_AGENT" '`commit:` names the commit' \
+  '`pr:` the PR whenever this chore wrote to it' 'whatever the status' 'Why:'
+
+# Why: both skills return at dispatch, so a next step run before DONE stops on the
+# dirty tree or races the commit.
+check 'shared/background-chore.md goes on only after DONE and relays otherwise' \
+  line_has_all "$CHORE_DOC" 'go on only after `DONE`' 'relay it and stop' 'Why:'
+# Why: a summary drops the exact command the user needs to finish by hand.
+check 'shared/background-chore.md relays a failed result block unedited' \
+  line_has_all "$CHORE_DOC" '`FAILED`, `BLOCKED` or `NEEDS_INPUT`' 'unedited' 'Why:'
+# Why: the denial is the user's gate, and another form of the command goes around it.
+check 'shared/background-chore.md never runs a blocked command in the main thread' \
+  line_has_all "$CHORE_DOC" 'Never run a blocked command yourself' 'Why:'
+# Why: a chore dispatched after a failed push would open a PR for commits the remote
+# does not have.
+check 'shared/background-chore.md dispatches no chore after a failed or denied push' \
+  line_has_all "$CHORE_DOC" 'If the push is denied or exits non-zero' 'no chore' 'Why:'
+# Why: a force-push destroys commits on the remote.
+check 'shared/background-chore.md never force-pushes' \
+  line_has_all "$CHORE_DOC" 'Never force-push' 'Why:'
+# Why: a completion notice with no result block reads as success.
+check 'shared/background-chore.md treats a missing ## Status: block as a failure' \
+  line_has_all "$CHORE_DOC" 'No `## Status:` block' 'is a failure' 'run no next step' 'Why:'
+# Why: a failed `git status` prints no files, which reads as nothing to commit.
+check 'shared/background-chore.md stops on a failed git status' \
+  line_has_all "$CHORE_DOC" 'git status --porcelain' \
+  'On a non-zero exit, stop and show its stderr' 'Why:'
+# Why: after a failed PR chore only a full refresh picks up its unreported commits.
+check 'shared/background-chore.md sends prev=none after a PR chore that did not end DONE' \
+  line_has_all "$CHORE_DOC" 'send `prev=none`' 'Why:'
+# Why: the push, its failure and the deferred edits are all ruled under this heading.
+check "shared/background-chore.md has the '### A pull request' heading" \
+  has_line "$CHORE_DOC" '### A pull request'
+# Why: the chore skips the branch guard, so without this line it runs nowhere and a
+# chore can commit on the base branch.
+check 'shared/background-chore.md ## Before dispatch runs the castor:commit branch guard' \
+  section_line_has_all "$CHORE_DOC" '## Before dispatch' '`castor:commit` step 2' 'branch guard'
+# Why: castor:commit returns at dispatch, so share-pr would start before the commit
+# exists.
+check "commit-and-share-pr waits for the chore's report before the next step" \
+  line_has_all "$COMBO" "Wait for the chore's report before the next step" 'Why:'
+
+# The pointer's exceptions. Why: without them the chore, which runs these same
+# skills, would be told to hand off again, and a `path=` commit would go to a chore
+# that only works in this worktree.
+check 'skills/commit/SKILL.md runs its own steps in the chore and when path= is given' \
+  line_has_all "$REPO_ROOT/skills/commit/SKILL.md" \
+  'follow it instead of the steps below' '`path=` is given' 'Run the steps here'
+# Why: without this the main thread runs the sections itself.
+check 'skills/share-pr/SKILL.md says to follow the handoff doc instead of its steps' \
+  line_has_all "$SHARE_SKILL" 'follow it instead of the steps below'
+
+# Why: chore-runner and background-chore.md cite these steps and sections by
+# number, so a renumbering makes them skip or replace the wrong one.
+for prefix in '1. **Recon' '2. **Branch guard' '3. **Review the diff' '4. **Stage' \
+    '5. **Message' '6. **Commit from a file' '7. **Ledger'; do
+  check "skills/commit/SKILL.md has a step starting '$prefix'" \
+    line_starts "$COMMIT_SKILL" "$prefix"
+done
+for prefix in '## 1. Preconditions' '## 2. Detect' '## 3. Push' '## 4. Create' '## 5. Update'; do
+  check "skills/share-pr/SKILL.md has a heading starting '$prefix'" \
+    line_starts "$SHARE_SKILL" "$prefix"
+done
+
+# Why: the PR chore maps the range while the user keeps editing, so a read of the
+# working tree puts calls in the LLD that the PR does not hold.
+check "agents/lld-writer.md map mode reads at the range's end commit, never the working tree" \
+  section_line_has_all "$LLD_WRITER" '### Map mode' "range's end commit \`<B>\`" \
+  'git show <B>:<path>' 'never from the working tree' 'Why:'
+# Why: a full refresh would otherwise replace a good section on a live PR with a
+# failure line.
+check 'skills/share-pr/SKILL.md keeps the existing section on an update when a writer fails' \
+  line_has_all "$SHARE_SKILL" 'A writer returned BLOCKED' \
+  'On an update, keep the section the PR body already has' 'report it as not refreshed' 'Why:'
+
 # --- skill snippets run the same in bash and zsh ----------------------------
 # A skill's snippet runs in the user's own shell. Why: zsh ties `path` to PATH,
 # so `w=${path:-.}` gave git every PATH entry as its folder, and `path=...`
@@ -972,6 +1258,169 @@ for shell in "bash --norc" "zsh -f"; do
   fi
 done
 rm -rf "$snippets"
+
+# --- chore-runner snippets, run in a real repo ------------------------------
+# These three snippets are the chore's only guard on what a commit holds. Why: a
+# snippet that lists or hashes nothing reads as "no hook rewrite".
+
+# chore_git <args...>: git in the fixture repo, with no hooks or signing.
+chore_git() {
+  git -C "$chore_repo" -c user.name=test -c user.email=test@example.invalid \
+    -c core.hooksPath=/dev/null -c commit.gpgsign=false "$@"
+}
+
+# chore_run <script>: runs the script in $shell from a subdirectory of the fixture.
+# Sets RUN_RAW (stdout), RUN_OUT (stdout C-sorted), RUN_ERR and RUN_RC. Why a
+# subdirectory: the names are relative to the root, so a snippet must move there
+# itself.
+chore_run() {
+  RUN_RAW="$(cd "$chore_repo/sub" && $shell -c "$1" 2>"$chore_tmp/err")"
+  RUN_RC=$?
+  RUN_OUT="$(printf '%s\n' "$RUN_RAW" | LC_ALL=C sort)"
+  RUN_ERR="$(cat "$chore_tmp/err")"
+}
+
+# lines <line...>: the arguments C-sorted, one a line, to compare with RUN_OUT.
+lines() {
+  printf '%s\n' "$@" | LC_ALL=C sort
+}
+
+# rewritten <before> <after>: the file names whose fingerprint line is new.
+rewritten() {
+  LC_ALL=C comm -13 <(printf '%s\n' "$1") <(printf '%s\n' "$2") | cut -d' ' -f2- | LC_ALL=C sort
+}
+
+# same <label> <want> <got>: pass when equal, else show what was got.
+same() {
+  if [ "$2" = "$3" ]; then
+    pass "$1"
+  else
+    fail "$1"
+    { printf 'want: %s\n' "$(printf '%s' "$2" | tr '\n' '|')"
+      printf 'got:  %s\n' "$(printf '%s' "$3" | tr '\n' '|')"
+      printf '%s\n' "$RUN_ERR" | head -3; } | cut -c1-200 | sed 's/^/    /'
+  fi
+}
+
+record_snippet="$(snippet_with "$CHORE_AGENT" '# dirty0')"
+fingerprint_snippet="$(snippet_with "$CHORE_AGENT" 'git hash-object')"
+compare_snippet="$(snippet_with "$CHORE_AGENT" "'<tree>' HEAD")"
+# Why: an empty snippet prints nothing, which the "matching commit" case expects.
+check 'agents/chore-runner.md has the record, fingerprint and tree comparison snippets' \
+  test -n "$record_snippet" -a -n "$fingerprint_snippet" -a -n "$compare_snippet"
+
+# Why: the user's own config (rename detection, hooks) must not change the result.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+for shell in "bash --norc" "zsh -f"; do
+  sh_name="${shell%% *}"
+  if ! command -v "$sh_name" >/dev/null 2>&1; then
+    echo "  [SKIP] chore-runner snippets in $sh_name: not installed"
+    continue
+  fi
+
+  chore_tmp="$(mktemp -d)"
+  chore_repo="$chore_tmp/repo"
+  new_repo "$chore_repo" chore
+  mkdir "$chore_repo/sub"
+  : >"$chore_repo/sub/keep"
+  for f in 'a b.txt' '[id]' 'i' 'tc.txt' 'old.txt'; do
+    printf '%s v1\n' "$f" >"$chore_repo/$f"
+  done
+  # A textconv driver that prints nothing for every file.
+  printf 'tc.txt diff=blank\n' >"$chore_repo/.gitattributes"
+  chore_git config diff.blank.textconv true
+  chore_git add -A
+  chore_git commit -qm base
+
+  # Staged: three edits and a rename. Unstaged on top: a staged file and `i`.
+  for f in 'a b.txt' '[id]' 'tc.txt'; do
+    echo staged >>"$chore_repo/$f"
+    chore_git --literal-pathspecs add -- "$f"
+  done
+  chore_git mv old.txt new.txt
+  echo unstaged >>"$chore_repo/a b.txt"
+  echo unstaged >>"$chore_repo/i"
+
+  chore_run "$record_snippet"
+  # Why: a wrong list turns a hook rewrite of unfrozen content into DONE.
+  same "chore-runner record snippet in $sh_name lists the staged files" \
+    "$(lines '[id]' 'a b.txt' new.txt tc.txt)" \
+    "$(printf '%s\n' "$RUN_RAW" | awk '/^# staged$/{s=1; next} /^# dirty0$/{s=0} s' | LC_ALL=C sort)"
+  # Why: a dirty file left out of dirty0 is re-added by the retry, unfrozen
+  # changes and all.
+  same "chore-runner record snippet in $sh_name lists the already dirty files" \
+    "$(lines 'a b.txt' i)" \
+    "$(printf '%s\n' "$RUN_RAW" | awk '/^# dirty0$/{d=1; next} d' | LC_ALL=C sort)"
+
+  chore_run "$fingerprint_snippet"
+  fp="$RUN_OUT"
+  # Why: a staged file left out of the fingerprint can be rewritten unnoticed.
+  same "chore-runner fingerprint in $sh_name has one line per staged file" \
+    "$(lines '[id]' 'a b.txt' new.txt tc.txt)" \
+    "$(printf '%s\n' "$fp" | cut -d' ' -f2- | LC_ALL=C sort)"
+
+  # Why: a file already dirty stays in `git diff --name-only` when a hook rewrites
+  # it, so only the hash shows the change, and the retry would re-add it.
+  echo rewritten >>"$chore_repo/a b.txt"
+  chore_run "$fingerprint_snippet"
+  same "chore-runner fingerprint in $sh_name changes only for a rewritten, already dirty file" \
+    'a b.txt' "$(rewritten "$fp" "$RUN_OUT")"
+  fp="$RUN_OUT"
+
+  # Why: read as a glob, `[id]` also matches `i`, which was never staged.
+  echo rewritten >>"$chore_repo/i"
+  chore_run "$fingerprint_snippet"
+  same "chore-runner fingerprint in $sh_name ignores a change to i beside a staged [id]" \
+    "$fp" "$RUN_OUT"
+  fp="$RUN_OUT"
+
+  # Why: an empty textconv driver hides the rewrite without --no-textconv.
+  echo rewritten >>"$chore_repo/tc.txt"
+  chore_run "$fingerprint_snippet"
+  same "chore-runner fingerprint in $sh_name sees a rewrite behind an empty textconv driver" \
+    'tc.txt' "$(rewritten "$fp" "$RUN_OUT")"
+
+  tree="$(chore_git write-tree)"
+  compare="${compare_snippet//<tree>/$tree}"
+  chore_git commit -qm frozen
+  chore_run "$compare"
+  # Why: output for a matching commit would fail every good chore.
+  same "chore-runner tree comparison in $sh_name prints nothing for a matching commit" \
+    '0:' "$RUN_RC:$RUN_OUT"
+
+  chore_git mv tc.txt moved.txt
+  chore_git commit -qm moved
+  chore_run "$compare"
+  # Why: a hidden old name lets a commit drop a file the user never staged.
+  same "chore-runner tree comparison in $sh_name lists both names of a moved file" \
+    "$(lines moved.txt tc.txt)" "$RUN_OUT"
+
+  # The index form, as the prose says to write it. Why: the retry check and the
+  # FAILED report both rest on it.
+  write_tree='"$(git write-tree)"'
+  compare_index="${compare_snippet/ HEAD / $write_tree }"
+  compare_index="${compare_index//<tree>/$(chore_git write-tree)}"
+  chore_git add -- i
+  chore_run "$compare_index"
+  same "chore-runner tree comparison in $sh_name against the index lists what was added" \
+    '0:i' "$RUN_RC:$RUN_OUT"
+
+  # Why: a diff that failed prints no names, which reads as a match.
+  chore_run "${compare_snippet//<tree>/0123456789012345678901234567890123456789}"
+  if [ -n "$compare_snippet" ] && [ "$RUN_RC" -ne 0 ]; then
+    pass "chore-runner tree comparison in $sh_name exits non-zero for a bad tree id"
+  else
+    fail "chore-runner tree comparison in $sh_name exits non-zero for a bad tree id (rc=$RUN_RC)"
+  fi
+  rm -rf "$chore_tmp"
+done
+unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
+
+# Why: the retry check and the FAILED report name the index form instead of
+# spelling a command, so without this sentence they have none to run.
+check 'agents/chore-runner.md says how to compare the index instead of HEAD' \
+  line_has_all "$CHORE_AGENT" 'To compare the index instead' \
+  '"$(git write-tree)"' 'in place of `HEAD`'
 
 # --- absence checks: every path the Phase 7 cut deletes stays deleted ----
 # docs/castor/specs/2026-12-01-phases-4-7.md `### 4.11 Phase 7 keep/delete` marks each of these delete.
@@ -1049,6 +1498,41 @@ if [ -f "$FIXTURE" ]; then
 else
   fail "tests/castor/fixtures/bad-plan.md exists"
 fi
+
+# --- the commit path runs no repo checks ------------------------------------
+# Castor orchestrates; the repo's git hooks decide what runs and when. Why: a check
+# step that creeps back runs the repo's checks twice, or when the repo did not ask.
+commit_path=()
+for rel in skills/commit/SKILL.md skills/share-pr/SKILL.md agents/chore-runner.md \
+    shared/background-chore.md skills/commit-and-share-pr/SKILL.md \
+    skills/castor-init/SKILL.md skills/improve-agents/SKILL.md; do
+  commit_path+=("$REPO_ROOT/$rel")
+done
+# A leading hyphen is excluded: `--no-verify` and `rev-parse --verify` are git flags.
+absent_check "the commit path has no verify step or key" \
+  '(^|[^-A-Za-z])verify([^A-Za-z]|$)' "${commit_path[@]}"
+# Why: without this line a CLAUDE.md command block or verification-before-completion
+# pulls the model back to running checks before it commits.
+if line_has_all "$COMMIT_SKILL" 'Run no test, lint or type-check command of your own' \
+     'git hooks' 'Why:'; then
+  pass "commit leaves tests, lint and type checks to git hooks"
+else
+  fail "commit leaves tests, lint and type checks to git hooks"
+fi
+
+# Why: the same for merge and PR. A suite run before the menu or after the merge is
+# a gate the repo did not choose.
+FINISH_SKILL="$REPO_ROOT/skills/finishing-a-development-branch/SKILL.md"
+absent_check "finishing-a-development-branch gates nothing on a test run" \
+  'full test suite|run the suite|verify tests|tests (pass|fail)|<test command>' "$FINISH_SKILL"
+# Why: the denylist only catches known wordings, and without the rule upstream's
+# test gate comes back reworded on a merge.
+check 'finishing-a-development-branch says to run no tests or checks to gate a merge or a push' \
+  line_has_all "$FINISH_SKILL" 'run no tests or checks to gate a merge or a push'
+# Why: commit and share-pr run no checks, so this skill must not ask for them there.
+absent_check "verification-before-completion does not claim the commit or PR path" \
+  'commit|push|PR creation|creating PRs' \
+  "$REPO_ROOT/skills/verification-before-completion/SKILL.md"
 
 echo
 echo "Passed: $PASSES  Failed: $FAILURES"
