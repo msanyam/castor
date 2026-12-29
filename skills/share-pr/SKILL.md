@@ -118,7 +118,7 @@ Sections, in this order:
 - [ ] <manual steps a reviewer can do to confirm the behavior>
 ```
 
-- **Summary block.** Before writing or updating it, Read `${CLAUDE_PLUGIN_ROOT}/shared/pr-summary.md` and follow it. Why: people copy it into chat.
+- **Summary block.** Before writing any body, Read `${CLAUDE_PLUGIN_ROOT}/shared/pr-summary.md` and follow it. Why: people copy it into chat.
 - **Copy Goals, Architecture and LLD as the writers wrote them.** Do not paraphrase or shorten them. Why: reviewers get the picture first, then the shape of the code.
 - **Test plan is manual steps only.** Do not list automated checks or their results. Why: CI and hooks already ran them, so restating them is noise.
 - **No AI attribution** in the title or the body.

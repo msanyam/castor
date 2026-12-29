@@ -726,6 +726,19 @@ if [ -f "$SUMMARY_REF" ] && line_has_all "$SUMMARY_REF" 'full refresh included' 
 else
   fail "shared/pr-summary.md keeps an existing block's wording on every update"
 fi
+# An incremental update runs no hld-writer, so an old body's prose is the only
+# record of the earlier work.
+if [ -f "$SUMMARY_REF" ] && line_has_all "$SUMMARY_REF" 'older body' 'build the block from' 'Why:'; then
+  pass "shared/pr-summary.md builds an older body's block from its own prose"
+else
+  fail "shared/pr-summary.md builds an older body's block from its own prose"
+fi
+# The file also holds the story rules, which apply when the block stays as is.
+if line_has_all "$SHARE_MD" 'Before writing any body' 'shared/pr-summary.md' 'Why:'; then
+  pass "share-pr reads shared/pr-summary.md before writing any body"
+else
+  fail "share-pr reads shared/pr-summary.md before writing any body"
+fi
 # A new PR has no URL until `gh pr create` returns, so the link needs an edit.
 if [ -f "$SUMMARY_REF" ] && line_has_all "$SUMMARY_REF" 'gh pr create' 'gh pr edit' 'Why:'; then
   pass "shared/pr-summary.md adds a new PR's own link after gh pr create"
