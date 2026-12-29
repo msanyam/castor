@@ -2,6 +2,8 @@
 
 The main thread's rules for handing a commit or a pull request to `castor:chore-runner`, which runs in the background in this worktree. For the chore itself, say and do only what is below. Why: the main thread should spend only a few lines on a chore.
 
+A task checklist add or refresh is not a chore: run `castor:share-pr` **Task checklist** here. Why: it may have to ask which PR, and this hand-off pushes.
+
 ## Before dispatch
 
 The chore cannot ask the user, so settle every question here. If a writer agent or command that writes files in this worktree is still running, say so, and do not dispatch a commit or start the push. Why: the content is fixed at this moment, so it could include half-done work.

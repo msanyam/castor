@@ -71,6 +71,7 @@ bash tests/castor/test-castor-config.sh
 bash tests/castor/test-worktree-scripts.sh
 bash tests/castor/test-contract.sh
 bash tests/castor/test-base-branch.sh
+bash tests/castor/test-pr-checklist.sh
 bash tests/castor/test-ledger-append.sh
 bash tests/castor/test-history-dirs.sh
 ```

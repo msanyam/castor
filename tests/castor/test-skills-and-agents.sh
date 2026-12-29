@@ -354,6 +354,55 @@ for rel in $RUBRICS; do
   fi
 done
 
+# share-pr points to the task checklist procedure, which runs pr-checklist. Why: a
+# renamed file would silently drop the checklist.
+SHARE_PR="$REPO_ROOT/skills/share-pr/SKILL.md"
+if [ -f "$SHARE_PR" ] && grep -qF 'shared/task-checklist.md' "$SHARE_PR" \
+    && [ -f "$REPO_ROOT/shared/task-checklist.md" ] \
+    && [ -f "$REPO_ROOT/shared/pr-checklist" ] && [ -x "$REPO_ROOT/shared/pr-checklist" ]; then
+  pass "skills/share-pr/SKILL.md points to shared/task-checklist.md, and shared/pr-checklist is executable"
+else
+  fail "skills/share-pr/SKILL.md points to shared/task-checklist.md, and shared/pr-checklist is executable"
+fi
+
+# A body rewrite in share-pr keeps the block between the two markers. Why:
+# without that rule a routine PR update deletes the task record.
+for marker in 'castor-tasks:start' 'castor-tasks:end'; do
+  if [ -f "$SHARE_PR" ] && grep -qF "$marker" "$SHARE_PR"; then
+    pass "skills/share-pr/SKILL.md names $marker"
+  else
+    fail "skills/share-pr/SKILL.md names $marker"
+  fi
+done
+
+# The background hand-off leaves a checklist add or refresh in the main thread, and
+# a chore reports the checklist. Why: the hand-off pushes, and a chore's result is
+# all the user sees of it.
+if [ -f "$REPO_ROOT/shared/background-chore.md" ] \
+    && grep -qF 'task checklist add or refresh is not a chore' "$REPO_ROOT/shared/background-chore.md"; then
+  pass "shared/background-chore.md keeps a task checklist add or refresh out of the chore"
+else
+  fail "shared/background-chore.md keeps a task checklist add or refresh out of the chore"
+fi
+if [ -f "$REPO_ROOT/agents/chore-runner.md" ] \
+    && grep -qF 'the task checklist result' "$REPO_ROOT/agents/chore-runner.md"; then
+  pass "agents/chore-runner.md reports the task checklist result"
+else
+  fail "agents/chore-runner.md reports the task checklist result"
+fi
+
+# The checklist procedure keeps two rules: add and refresh push nothing, and a
+# subagent run shows the main thread only the result it returns. Why: no script
+# test reads this prose, so dropping either rule would go unnoticed.
+TASK_CHECKLIST="$REPO_ROOT/shared/task-checklist.md"
+for phrase in 'pushes nothing' 'result it returns'; do
+  if [ -f "$TASK_CHECKLIST" ] && grep -qF "$phrase" "$TASK_CHECKLIST"; then
+    pass "shared/task-checklist.md contains '$phrase'"
+  else
+    fail "shared/task-checklist.md contains '$phrase'"
+  fi
+done
+
 # lld-reviewer reads the shared rubric and holds no item lines of its own (D4).
 if [ -f "$LLD" ]; then
   if grep -qF 'shared/lld-rubric.md' "$LLD"; then
