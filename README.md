@@ -26,12 +26,12 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `castor:requesting-code-review` | After completing tasks or major features. |
 | `castor:receiving-code-review` | Before acting on review feedback. |
 | `castor:using-git-worktrees` | Feature work that needs isolation from the current workspace. |
-| `castor:finishing-a-development-branch` | Implementation is done and tests pass; decide how to integrate. |
+| `castor:finishing-a-development-branch` | Implementation is done; decide how to integrate. |
 | `castor:writing-skills` | Creating or editing skills. |
 | `castor:using-castor` | The bootstrap that teaches the session to find and use skills. |
 | `castor:castor-init` | A repo has no `.claude/castor.yaml` yet, or you want to create or regenerate it. |
 | `castor:commit` | Commit changes only; it does not push or open a PR. |
-| `castor:share-pr` | The work is done and you want a pull request opened or refreshed for the current branch; it does not commit. |
+| `castor:share-pr` | The work is done and you want a pull request opened or refreshed for the current branch; it does not commit. For work split across several PRs, it also keeps a task checklist in the PR body; after merges, ask "refresh the task checklist" to update the ticks. |
 | `castor:commit-and-share-pr` | `/castor:commit-and-share-pr`: commit, then open or refresh the pull request. It runs the two skills above, stops if the commit fails, and never merges. |
 | `castor:worktree` | `/castor:worktree`: create a project worktree under `.worktrees/` seeded with the gitignored files and dependencies named in `.claude/castor.yaml`, or re-seed one. |
 | `castor:code-review` | `/castor:code-review`: a local review of the current checkout's changes against the base branch, printed in the terminal. |
@@ -53,6 +53,7 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `work-manager` | Builds one slice of an approved plan: sizes it, runs the test-writer and writer pairs in parallel, reviews each task and returns a slice report. |
 | `agents-improver` | Turns human feedback on agent-written work into small, evidence-backed rule edits in a worktree; it never commits or pushes. |
 | `stale-cleaner` | Reports stale worktrees, branches and Conductor workspaces in one repo with the evidence for each, then removes only the ids you name. |
+| `chore-runner` | Makes a commit, or opens or updates a pull request, in the background from a brief and returns a short status; it never edits source files. |
 
 ## Stale cleaner
 
@@ -126,6 +127,8 @@ The nested-repository check does not look inside those dependency, cache and bui
 - If Conductor's "Delete branch on archive" setting is on, archiving deletes the branch too. The agent cannot read the setting.
 
 **Commit subjects and PR titles** follow [gitmoji](https://gitmoji.dev), for example `[client] :sparkles: add credit balance indicator to header`. A repo's written rules win: a commit-lint config, `.claude/castor/commit.md`, `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md` that states a format. Without one it is gitmoji, whatever past commits look like. The rules are in [commit-message.md](skills/commit/references/commit-message.md) and the emoji list in [shared/gitmoji.md](shared/gitmoji.md).
+
+**Checks:** `castor:commit`, `castor:share-pr` and `castor:finishing-a-development-branch` run no tests or lint to gate a commit, push or merge. The repo's git hooks decide what runs and when, so a repo without hooks gets no local check there. The build skills still run tests while they work. A `verify:` key left in `.claude/castor.yaml` is ignored.
 
 **Diagnosis:** `/castor:diagnose-castor` explains why a castor session went wrong (repeated work, ignored plans, a skill that did not fire, cost) and can build a bug report for the maintainers.
 

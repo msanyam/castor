@@ -1,0 +1,708 @@
+#!/usr/bin/env bash
+# pr-checklist sync <pr-number> [record.json]: write the task section of an
+# initiative into PR bodies, between <!-- castor-tasks:start --> and
+# <!-- castor-tasks:end -->. Run it inside the repo. record.json holds
+# {initiative, tasks:[{id,title,done}], covers, partial}; covers and partial hold
+# task ids or saved {id,title} entries, and may both be left out to keep what
+# <pr-number> already records for that initiative. A saved entry with
+# "shared": true is not matched by its title alone.
+# Without the file, the newest list stored for <pr-number>'s initiative is used.
+#
+# It edits <pr-number> and every open or merged sibling, so each PR of the
+# initiative shows the whole list with links to the PRs covering each task.
+# Siblings are the PRs whose body records the same initiative, found by searching
+# for its path and among the 30 newest (search indexing lags). A fork PR by
+# another author is never one. Why: its record could write titles into them all.
+# A <pr-number> with no record yet is written first, so a sibling syncing at the
+# same time finds it. Every byte outside the markers is preserved, and a PR whose
+# section would not change is not edited.
+#
+# A task is ticked when the list says done, or a landed PR covers it: merged into
+# the base branch, or into a branch that a same-repo PR merged later carried
+# there. A merged PR not landed shows "waiting on parent". Why: a child merged
+# into a stacked parent is not in the base yet. Such a tick is not stored in the
+# record. Why: a stored one would be carried forward and could never be undone.
+#
+# Each body is read again just before `gh pr edit`. Why: the edit replaces the
+# whole body, so writing from an older read drops whatever a human or another run
+# added since. There is no lock; the window left is between that read and the edit.
+# The task list is not read again: it is as of discovery, so a newer list written
+# into a sibling after that is overwritten.
+#
+# A fork <pr-number> by another author is skipped only when no record file is
+# given. With one it is written and its siblings are synced, but it is never
+# linked or ticked in them.
+#
+# Exit 0: done, skips included (broken markers, an unreadable record, a record
+# removed or changed during the run, a fork <pr-number> by another author, a body
+# that would pass 65536 characters). Exit 1: gh or jq failed; a
+# body that could not be written is named, and the rest are still tried. Also
+# exit 1: a PR is merged and base-branch cannot name the base, or a parent lookup
+# failed; no sibling is edited then. Exit 2: usage or a malformed record; nothing
+# was edited.
+# Needs bash 3.2+, gh, jq.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+FIELDS=number,state,body,baseRefName,headRefName,isCrossRepository,author,mergedAt
+PARENT_FIELDS=baseRefName,headRefName,isCrossRepository,mergedAt
+
+# Quoted heredoc, so the jq text reaches jq byte for byte.
+IFS= read -r -d '' JQ_DEFS <<'JQ' || true
+def start_marker: "<!-- castor-tasks:start -->";
+def end_marker: "<!-- castor-tasks:end -->";
+
+def word: type == "string" and . != "";
+def named: type == "object" and (.id | word) and (.title | word);
+def unique_ids: [.[].id] | length == (unique | length);
+
+# The path goes from an editable PR body into a shell command, and a second
+# spelling of one path would start a second initiative.
+def initiative_ok:
+  word
+  and (test("^/|[\"'`$\\\\<>\\p{Cc}]") | not)
+  and all(split("/")[]; IN("", ".", "..") | not);
+
+def record_error:
+  if type != "object" then "not a JSON object"
+  elif .initiative | initiative_ok | not
+  then "initiative must be a repo-relative path without quotes, backticks, $, \\, <, >, control characters, or empty, . or .. segments"
+  elif .tasks
+    | type == "array" and length > 0
+      and all(.[]; named and (.done | . == null or type == "boolean"))
+    | not
+  then "tasks must be a non-empty list of {id, title, done}"
+  elif .tasks | unique_ids | not then "task ids must be unique"
+  else
+    [.tasks[].id] as $ids
+    | (.covers // []) as $covers
+    | (.partial // []) as $partial
+    | if ($covers | type) != "array" or ($partial | type) != "array"
+      then "covers and partial must be lists of task ids"
+      elif all(($covers + $partial)[]; named or (type == "string" and IN($ids[]))) | not
+      then "covers and partial must hold ids in tasks or {id, title} entries"
+      elif any($covers[] | strings; IN($partial[])) then "an id is in both covers and partial"
+      elif (has("covers") or has("partial")) and $covers + $partial == []
+      then "covers and partial are both empty"
+      else null
+      end
+  end;
+
+def normal_tasks: map({id, title, done: (.done == true)});
+
+# Input: the slurped record file.
+def file_record:
+  if length != 1 then error("expected one JSON object") else .[0] end
+  | record_error as $reason
+  | if $reason then error($reason) else . end
+  | (.covers // []) as $covers
+  | (.partial // []) as $partial
+  | def entries($items):
+      map(select(.id | IN($items[])) | {id, title})
+      + [$items[] | objects | {id, title, shared: (.shared == true)}];
+    {initiative, tasks: (.tasks | normal_tasks)}
+    + if has("covers") or has("partial")
+      then {covers: (.tasks | entries($covers)), partial: (.tasks | entries($partial))}
+      else {}
+      end;
+
+# Input: lines without "\r". Returns the indexes outside code fences, and the line
+# that opened a fence nothing closed.
+def fences:
+  . as $lines
+  | reduce range(0; length) as $i
+      ({open: null, plain: []};
+       $lines[$i] as $line
+       | if .open == null then
+           ([$line
+             | capture("^(?<pad> {0,3}(?<item>(?:[-*+]|[0-9]{1,9}[.)]) +)?)(?<mark>`{3,}(?=[^`]*$)|~{3,})")]
+            | first) as $fence
+           | if $fence == null then .plain += [$i]
+             else .open = {at: $i, mark: $fence.mark,
+                           indent: (if ($fence.item // "") == "" then 3 else ($fence.pad | length) + 3 end)}
+             end
+         else
+           .open as $open
+           | if any($line | capture("^(?<pad> *)(?<mark>`{3,}|~{3,})[ \t]*$");
+                    (.pad | length) <= $open.indent and (.mark | startswith($open.mark)))
+             then .open = null
+             else .
+             end
+         end)
+  | {plain, unclosed: .open.at};
+
+# The body by line, with the section's first and last line (from, to) when present.
+def parse_body($body):
+  ($body | split("\n")) as $lines
+  | ($lines | map(rtrimstr("\r"))) as $bare
+  | ($bare | fences) as $f
+  | [$f.plain[] | select($bare[.] == start_marker)] as $starts
+  | $starts[0] as $from
+  | (if $from == null then null
+     else first($f.plain[] | select(. > $from and $bare[.] == end_marker)) // null
+     end) as $to
+  # A second start before the end is broken too. Why: replacing from the first one
+  # would delete the human text between them.
+  | {lines: $lines, bare: $bare, plain: $f.plain, unclosed: $f.unclosed, from: $from, to: $to,
+     broken: ($from != null and ($to == null or any($starts[1:][]; . < $to)))};
+
+def entry_list: type == "array" and all(.[]; named);
+
+# Each covers and partial entry is marked "shared" when the record has more than
+# one task with its title, so match_task does not go by that title alone.
+def read_record($body):
+  parse_body($body) as $p
+  | if $p.from == null then null
+    else
+      first(
+        $p.plain[]
+        | select(. > $p.from and ($p.to == null or . < $p.to))
+        | $p.bare[.]
+        | capture("^<!-- castor-tasks (?<json>[{].*[}]) -->[ \t]*$").json
+        | fromjson?
+        | select((.initiative | initiative_ok)
+                 and (.at | type == "string"
+                      and test("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"))
+                 and (.tasks | entry_list and length > 0 and unique_ids)
+                 and (.covers | entry_list) and (.partial | entry_list))
+        | ([.tasks | group_by(.title)[] | select(length > 1) | .[0].title]) as $shared
+        | (.covers, .partial) |= map(. + {shared: (.title | IN($shared[]))})
+      ) // null
+    end;
+
+def unreadable($body): parse_body($body).from != null and read_record($body) == null;
+
+def records_initiative($initiative):
+  (read_record(.body) | .initiative) == $initiative;
+
+def trusted($login): (.isCrossRepository | not) or .author.login == $login;
+
+# Drops CLOSED PRs, other initiatives and records nobody vouches for.
+def trusted_siblings($prs; $initiative; $login):
+  [$prs[]
+   | select(.state != "CLOSED" and trusted($login) and records_initiative($initiative))];
+
+def latest_list($records):
+  $records | max_by(.at) | if . == null then null else {initiative, at, tasks} end;
+
+# The index of the task a stored entry stands for. A bare number is not enough:
+# a re-sliced plan moves "Slice n" and "Task n" onto other work.
+def match_task($tasks; $entry):
+  [range($tasks | length) | select($tasks[.].title == $entry.title)] as $titled
+  | first(
+      ($titled[] | select($tasks[.].id == $entry.id)),
+      (if ($titled | length) == 1 and ($entry.shared | not) then $titled[0] else empty end),
+      (if $entry.id | test("^(Slice|Task) [0-9]") then empty
+       else range($tasks | length) | select($tasks[.].id == $entry.id)
+       end),
+      null);
+
+# Input: a task list. An entry the list lacks is appended, so none is dropped.
+# .found is the {id, title} each entry landed on, in entry order.
+def place($entries):
+  reduce $entries[] as $entry
+    ({tasks: ., found: []};
+     match_task(.tasks; $entry) as $i
+     | if $i != null then .found += [.tasks[$i] | {id, title}]
+       else
+         [.tasks[].id] as $taken
+         | ($entry | {id, title} | if .id | IN($taken[]) then .id = .title else . end) as $new
+         # Already appended for an equal entry, when two tasks share its title.
+         | if any(.tasks[]; .id == $new.id and .title == $new.title) then .found += [$new]
+           else
+             ($new | .id |= until(IN($taken[]) | not; . + " (2)")) as $new
+             | .tasks += [$new + {done: false}]
+             | .found += [$new]
+           end
+       end);
+
+def once: reduce .[] as $item ([]; if any(.[]; . == $item) then . else . + [$item] end);
+
+# Input: a task list. $own's covers and partial as they land on it: each task once
+# per list, and a partly done one is not covered.
+def place_own($own):
+  place($own.covers) as $c
+  | ($c.tasks | place($own.partial)) as $p
+  | ($p.found | once) as $partial
+  | {tasks: $p.tasks, covers: (($c.found | once) - $partial), partial: $partial};
+
+def merge_list($list; $records):
+  $list | .tasks |= (place([$records[] | .covers[], .partial[]]) | .tasks);
+
+# The PRs in $merged that carried $pr's base branch onward. A fork's branch of
+# the same name, or an earlier PR that reused it, did not carry this work.
+def parents($pr; $merged):
+  $merged[]
+  | select(.headRefName == $pr.baseRefName and (.isCrossRepository | not)
+           and .mergedAt > $pr.mergedAt);
+
+# For each branch, the latest merge time at which a landed same-repo PR carried it.
+# One walk, newest first: a parent is merged after its child, so it is settled
+# before the child is reached. Why: following every parent path takes time
+# exponential in the back-merges between two branches.
+def landed_heads($merged; $base):
+  reduce ($merged | sort_by(.mergedAt) | reverse[]) as $p ({};
+    if ($p.isCrossRepository | not)
+       and ($p.baseRefName == $base or (.[$p.baseRefName] // "") > $p.mergedAt)
+    then .[$p.headRefName] |= (. // $p.mergedAt)
+    else .
+    end);
+
+def landed($pr; $heads; $base):
+  $pr.baseRefName == $base or ($heads[$pr.baseRefName] // "") > $pr.mergedAt;
+
+def link_state($pr; $heads; $base):
+  if $pr.state == "OPEN" then "open"
+  elif landed($pr; $heads; $base) then "landed"
+  else "waiting"
+  end;
+
+# The nearest branch not yet asked about on the parent chain of a member that is
+# not landed, up to 10 levels; "" when there is none.
+def unasked_parent($members; $merged; $asked; $base):
+  landed_heads($merged; $base) as $heads
+  # A level keeps the oldest PR of each base branch: its parents include those of
+  # the others. Why: expanding every PR takes time quadratic in the PRs held.
+  | def chain($levels):
+    if $levels == 0 then empty
+    else .[], ([.[] as $pr | parents($pr; $merged)]
+               | group_by(.baseRefName) | map(min_by(.mergedAt)) | chain($levels - 1))
+    end;
+  first([$members[] | select(landed(.; $heads; $base) | not)]
+        | chain(10) | .baseRefName | select(IN($asked[]) | not)) // "";
+
+# Keeps visible text from mentioning people or closing issues. Existing code spans
+# stay; a stray backtick is escaped so it cannot pair with an added one and leave
+# the mention outside the span.
+def inert:
+  gsub("(?<keep>\\\\[\\\\`]|(?<run>`+)(?!`).*?(?<!`)\\k<run>(?!`))"
+       + "|(?<stray>`+)"
+       + "|\\\\?(?<![A-Za-z0-9_])(?:(?<mention>@[A-Za-z0-9][A-Za-z0-9_/-]*)"
+       + "|(?<word>(?i:close[sd]?|fix(?:es|ed)?|resolve[sd]?))(?<gap>[ \t]*:?[ \t]*)"
+       + "(?<issue>(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+|(?i:gh)-[0-9]+"
+       + "|https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[0-9]+))";
+    if .keep then .keep
+    elif .stray then .stray | gsub("`"; "\\`")
+    elif .mention then "`" + .mention + "`"
+    # One span when they touch: two would join their backticks into one run.
+    elif .gap == "" then "`" + .word + .issue + "`"
+    else "`" + .word + "`" + .gap + "`" + .issue + "`"
+    end);
+
+def visible:
+  gsub("[ \t]*[\r\n]+[ \t]*"; " ")
+  | until(contains("<!--") | not; gsub("<!--"; ""))
+  | inert;
+
+# Escaped so a title holding "-->" cannot close the comment early. The path stays
+# as is, because sibling search looks for it; initiative_ok bars "<" and ">".
+def record_line:
+  "<!-- castor-tasks {\"initiative\":\(.initiative | tojson),"
+  + ({at, tasks, covers, partial} | tojson
+     | gsub("<"; "\\u003c") | gsub(">"; "\\u003e") | gsub("@"; "\\u0040") | gsub("#"; "\\u0023")
+     | .[1:])
+  + " -->";
+
+def initiative_name:
+  split("/")
+  | if length > 1 and last == "tasks.md" then .[-2]
+    else last | sub("[.][^.]*$"; "") | sub("^[0-9]{4}-[0-9]{2}-[0-9]{2}-"; "")
+    end;
+
+def render_section($list; $own; $prs):
+  $list.tasks as $tasks
+  | [$own.covers[].id] as $covers
+  | [$own.partial[].id] as $partial
+  | (if $covers != [] then $covers else $partial end) as $tagged
+  | [$tasks[].id | select(IN($tagged[]))] as $ids
+  | (if $ids != [] and all($tasks[].id; test("^Slice [0-9]+$"))
+     then "Slice " + ($ids | map(ltrimstr("Slice ")) | join(",")) + "/\($tasks | length)"
+     else $ids | join(", ")
+     end) as $which
+  | ([$which, ($list.initiative | initiative_name)] | map(select(. != "")) | join(" · ") | visible) as $tag
+  # Ticks from landed PRs stay out of $tasks, which goes into the record.
+  | [$prs[] | select(.state == "landed") as $p | $tasks | place_own($p) | .covers[].id] as $landed
+  | def ticked: .done == true or (.id | IN($landed[]));
+  [$prs[]
+     | select(.number != $own.number)
+     | (.covers + .partial) as $entries
+     | {number,
+        text: ("#\(.number)" + ({open: " in review", waiting: " waiting on parent"}[.state] // "")),
+        ids: [$tasks | place($entries) | .found[].id]}] as $others
+  | [start_marker,
+     ({initiative: $list.initiative, at: $list.at, tasks: $tasks,
+       covers: $own.covers, partial: $own.partial} | record_line),
+     "## Tasks",
+     "",
+     "**\($tag)** (\([$tasks[] | select(ticked)] | length) of \($tasks | length) done)",
+     ""]
+    + [$tasks[]
+       | . as $task
+       | ([(if .id | IN($covers[]) then {number: $own.number, text: "**this PR**"}
+            elif .id | IN($partial[]) then {number: $own.number, text: "**this PR (part)**"}
+            else empty
+            end),
+           ($others[] | select(any(.ids[]; . == $task.id)))]
+          | sort_by(.number) | map(" · " + .text) | add) as $links
+       | "- [" + (if ticked then "x" else " " end) + "] "
+         + (if .id == .title then .title else .id + ": " + .title end | visible)
+         + ($links // "")]
+    + [end_marker]
+  | join("\n");
+
+# The plain lines that start inside an HTML comment which a later line closes.
+# A "<!--" in a code span is text, not a comment.
+def commented($p):
+  reduce $p.plain[] as $i
+    ({open: false, pending: [], hidden: []};
+     ($p.bare[$i] | gsub("(?<run>`+)(?!`).*?(?<!`)\\k<run>(?!`)"; "")) as $line
+     | if .open then
+         .pending += [$i]
+         | if $line | contains("-->") then .hidden += .pending | .pending = [] else . end
+       else .
+       end
+     | ([$line | scan("<!--|-->")] | last) as $mark
+     | if $mark == null then . else .open = ($mark == "<!--") end)
+  | .hidden;
+
+# The body with $new (the section's lines) added: before the first "##" heading after
+# "## Summary", else at the end. A commented-out heading does not count. A fence
+# nothing closes would swallow a section appended after it (and the next run would
+# add another), so it goes before it.
+def insert_section($p; $body; $new; $cr):
+  commented($p) as $hidden
+  | [$p.plain[]
+     | select((IN($hidden[]) | not) and ($p.bare[.] | test("^ {0,3}##([ \t]|$)")))] as $headings
+  | (first($headings[] | select($p.bare[.] | test("^ {0,3}##[ \t]+Summary[ \t#]*$"))) // null) as $summary
+  | ((if $summary == null then null else first($headings[] | select(. > $summary)) // null end)
+     // $p.unclosed) as $at
+  | if $at != null then
+      $p.lines[:$at]
+      + (if $at > 0 and $p.bare[$at - 1] != "" then [$cr] else [] end)
+      + ($new | map(. + $cr))
+      + [$cr]
+      + $p.lines[$at:]
+      | join("\n")
+    else
+      ($cr + "\n") as $eol
+      | $body
+        + (if $body == "" or ($body | test("\n\r?\n$")) then ""
+           elif $body | endswith("\n") then $eol
+           else $eol + $eol
+           end)
+        + ($new | join($eol))
+    end;
+
+def rewrite_body($body; $section):
+  parse_body($body) as $p
+  | ($section | split("\n")) as $new
+  | (if any($p.lines[]; endswith("\r")) then "\r" else "" end) as $cr
+  | if $p.broken then {status: "broken", body: $body}
+    elif $p.from != null and $p.bare[$p.from:$p.to + 1] == $new then {status: "unchanged", body: $body}
+    else
+      (if $p.from == null then insert_section($p; $body; $new; $cr)
+       else
+         $p.lines[:$p.from]
+         + ($new[:-1] | map(. + $cr))
+         # The end marker keeps its own line ending: that byte is outside the section.
+         + [$new[-1] + (if $p.lines[$p.to] | endswith("\r") then "\r" else "" end)]
+         + $p.lines[$p.to + 1:]
+         | join("\n")
+       end) as $out
+      | if ($out | length) > 65536 then {status: "too_long", body: $body}
+        else {status: "changed", body: $out}
+        end
+    end;
+JQ
+
+usage() {
+  echo "usage: pr-checklist sync <pr-number> [record.json]" >&2
+  exit 2
+}
+
+# validate_record <file>: print the record normalized, not in the file's shape:
+# done is defaulted, and covers and partial hold {id, title} objects, not id
+# strings; both are absent when the file omits both. Its failure is exit status 2:
+# a malformed record.
+validate_record() {
+  jq -cs "$JQ_DEFS"'file_record' <"$1" || {
+    echo "pr-checklist: malformed record: $1" >&2
+    return 2
+  }
+}
+
+# fetch_pr <pr>
+fetch_pr() {
+  gh pr view "$1" --json "$FIELDS"
+}
+
+# Asks once for the gh user and keeps it in $login.
+need_login() {
+  [ -n "$login" ] || login="$(gh api user -q .login)"
+}
+
+# find_siblings <initiative>: the PRs that could belong to it, by number. The
+# search matches any mention of the path; trusted_siblings decides which count.
+find_siblings() {
+  local matched recent count
+  matched="$(gh pr list --state all --search "\"$1\" in:body" --limit 100 --json "$FIELDS")" || return 1
+  count="$(jq length <<<"$matched")" || return 1
+  [ "$count" -lt 100 ] \
+    || echo "pr-checklist: sibling search hit its 100 PR limit; older siblings may be missing" >&2
+  recent="$(gh pr list --state all --limit 30 --json "$FIELDS")" || return 1
+  printf '%s\n%s\n' "$matched" "$recent" | jq -cs 'add | unique_by(.number)'
+}
+
+# gather_siblings: set $siblings to the trusted siblings of $pr in $initiative,
+# and $found to everything listed, and report those whose record is unreadable.
+# Bodies go to jq on stdin. Why: a hundred of them pass the argument size limit.
+gather_siblings() {
+  local others forks damaged n
+  found="$(find_siblings "$initiative")" || return 1
+  others="$(jq -c --argjson n "$pr" 'map(select(.number != $n))' <<<"$found")" || return 1
+  forks="$(jq --arg initiative "$initiative" "$JQ_DEFS"'
+    any(.[]; .isCrossRepository and .state != "CLOSED" and records_initiative($initiative))
+  ' <<<"$others")" || return 1
+  if [ "$forks" = true ]; then
+    need_login || return 1
+  fi
+  siblings="$(jq -c --arg initiative "$initiative" --arg login "$login" \
+    "$JQ_DEFS"'trusted_siblings(.; $initiative; $login)' <<<"$others")" || return 1
+  damaged="$(jq -r --arg initiative "$initiative" "$JQ_DEFS"'
+    .[] | select(.state != "CLOSED" and (.isCrossRepository | not)
+                 and (.body | contains($initiative)) and unreadable(.body))
+    | .number
+  ' <<<"$others")" || return 1
+  for n in $damaged; do
+    report "$n" unreadable
+  done
+}
+
+# fetch_parents <merged-members>: print the merged PRs already fetched, <pr>
+# included, plus what gh lists for each parent branch those do not show
+# as landed, once per branch. Why: one failed lookup stops the run, and parents
+# are usually siblings already held.
+fetch_parents() {
+  local members=$1 asked='[]' branch listed merged
+  merged="$(printf '%s\n%s\n' "$found" "$pr_json" | jq -cs '
+    [.[0][], .[1] | select(.state == "MERGED")
+     | {baseRefName, headRefName, isCrossRepository, mergedAt}]')" || return 1
+  while :; do
+    branch="$(jq -r --argjson members "$members" --argjson asked "$asked" --arg base "$base" \
+      "$JQ_DEFS"'. as $merged | unasked_parent($members; $merged; $asked; $base)' <<<"$merged")" || return 1
+    [ -n "$branch" ] || break
+    listed="$(gh pr list --state merged --head "$branch" --limit 100 --json "$PARENT_FIELDS")" || return 1
+    merged="$(printf '%s\n%s\n' "$merged" "$listed" | jq -cs 'add')" || return 1
+    asked="$(jq -c --arg branch "$branch" '. + [$branch]' <<<"$asked")" || return 1
+  done
+  printf '%s\n' "$merged"
+}
+
+# gather_parents: set $base and $merged, what link_state judges merged PRs by.
+# With no merged member neither is needed, so base-branch is not run.
+gather_parents() {
+  local members
+  members="$(jq -c --argjson self "$self" --argjson trusted "$trusted" '
+    [.[], ($self | select($trusted))]
+    | map(select(.state == "MERGED") | {baseRefName, mergedAt})' <<<"$siblings")" || return 1
+  [ "$members" != '[]' ] || return 0
+  if ! base="$("$HERE/base-branch")"; then
+    # Its own advice, to pass a base explicitly, does not apply to this script.
+    echo "pr-checklist: base branch unknown, see the error above. If none is configured, set base_branch in .claude/castor.yaml or run: git remote set-head origin -a" >&2
+    return 1
+  fi
+  merged="$(fetch_parents "$members")" || return 1
+}
+
+# render_pr_body <n> <pr-json> <file-own> <stored>: print {status, body} for this
+# run's list ($list, with links to $prs) on that body. covers and partial are the
+# first of these that is not null: <file-own> (from the record file), the record
+# in the body itself, <stored> (the record read before this run's edit). With none
+# of them, or when the body's record has moved to another initiative, the body is
+# left alone with status "removed": it changed after it was listed.
+render_pr_body() {
+  jq -c --argjson n "$1" --argjson list "$list" --argjson prs "$prs" \
+    --argjson file_own "$3" --argjson stored "$4" "$JQ_DEFS"'
+    .body as $body
+    | read_record($body) as $record
+    | (if $file_own != null then $file_own
+       elif $record == null then $stored
+       elif $record.initiative == $list.initiative then $record
+       else null
+       end) as $own
+    | if $own == null then
+        {status: (if parse_body($body).broken then "broken" else "removed" end), body: $body}
+      else
+        ($list.tasks | place_own($own)) as $placed
+        | rewrite_body($body; render_section($list + {tasks: $placed.tasks};
+            {number: $n, covers: $placed.covers, partial: $placed.partial}; $prs))
+      end
+  ' <<<"$2"
+}
+
+# sync_pr <n> <pr-json> <file-own> <stored>: bring one body up to date and set
+# $outcome to updated, unchanged, broken, removed or too_long; the last two
+# arguments are render_pr_body's. It leaves $result holding the body as it now stands. It prints
+# nothing, so a PR written twice still gets one line. Returns 1 when it could not.
+# The caller tests the status, which switches set -e off in here, so every command
+# that can fail returns by hand.
+sync_pr() {
+  local n=$1 file_own=$3 stored=$4 status
+  result="$(render_pr_body "$n" "$2" "$file_own" "$stored")" || return 1
+  status="$(jq -r .status <<<"$result")" || return 1
+  if [ "$status" != unchanged ]; then
+    # See the header for why the body is read again.
+    local fresh
+    fresh="$(gh pr view "$n" --json body)" || return 1
+    result="$(render_pr_body "$n" "$fresh" "$file_own" "$stored")" || return 1
+    status="$(jq -r .status <<<"$result")" || return 1
+  fi
+  if [ "$status" = changed ]; then
+    # -j and a file: the body keeps its trailing newlines and no shell expands it.
+    jq -j .body <<<"$result" >"$body_file" || return 1
+    gh pr edit "$n" --body-file "$body_file" >/dev/null || return 1
+    status=updated
+  fi
+  outcome=$status
+}
+
+# report <n> <outcome>
+report() {
+  case "$2" in
+    updated | unchanged) echo "pr-checklist: $2 #$1" ;;
+    broken) echo "pr-checklist: skipped #$1: broken markers" >&2 ;;
+    removed) echo "pr-checklist: skipped #$1: record removed or changed during the run" >&2 ;;
+    unreadable) echo "pr-checklist: skipped #$1: unreadable record" >&2 ;;
+    too_long) echo "pr-checklist: skipped #$1: body over 65536 characters" >&2 ;;
+  esac
+}
+
+{ [ "$#" -ge 2 ] && [ "$#" -le 3 ] && [ "$1" = sync ]; } || usage
+pr=$2
+case "$pr" in "" | *[!0123456789]*) usage ;; esac
+
+# Validated before any gh call. Why: exit 2 promises that nothing was edited.
+record=null
+if [ "$#" -eq 3 ]; then
+  record="$(validate_record "$3")" || exit 2
+fi
+
+pr_json="$(fetch_pr "$pr")" || exit 1
+held="$(jq -c "$JQ_DEFS"'read_record(.body)' <<<"$pr_json")" || exit 1
+if [ "$record" = null ] && [ "$held" = null ]; then
+  damaged="$(jq "$JQ_DEFS"'unreadable(.body)' <<<"$pr_json")" || exit 1
+  if [ "$damaged" = true ]; then
+    report "$pr" unreadable
+  else
+    echo "pr-checklist: no checklist on #$pr"
+  fi
+  exit 0
+fi
+initiative="$(jq -rn --argjson record "$record" --argjson held "$held" \
+  '($record // $held).initiative')" || exit 1
+
+# A fork's stored record is someone else's text unless the fork is the user's own.
+login=""
+trusted="$(jq -r '.isCrossRepository | not' <<<"$pr_json")" || exit 1
+if [ "$trusted" = false ]; then
+  need_login || exit 1
+  trusted="$(jq -r --arg login "$login" "$JQ_DEFS"'trusted($login)' <<<"$pr_json")" || exit 1
+fi
+# The record on <pr> that this run may use: trusted and of this initiative.
+stored=null
+if [ "$trusted" = true ]; then
+  stored="$(jq -c --arg initiative "$initiative" \
+    'if .initiative == $initiative then . else null end' <<<"$held")" || exit 1
+fi
+
+file_own=null
+if [ "$record" != null ]; then
+  file_own="$(jq -c 'if has("covers") then {covers, partial} else null end' <<<"$record")" || exit 1
+  if [ "$file_own" = null ] && [ "$stored" = null ]; then
+    echo "pr-checklist: malformed record: $3: covers and partial are omitted, and #$pr has no trusted record of this initiative to keep them from" >&2
+    exit 2
+  fi
+elif [ "$trusted" = false ]; then
+  echo "pr-checklist: skipped #$pr: fork PR by another author" >&2
+  exit 0
+fi
+
+body_file="$(mktemp)" || exit 1
+trap 'rm -f "$body_file"' EXIT
+
+now="$(jq -rn 'now | todate')" || exit 1
+early=""
+if [ "$held" = null ]; then
+  list="$(jq -c --arg now "$now" '{initiative, at: $now, tasks}' <<<"$record")" || exit 1
+  prs='[]'
+  if ! sync_pr "$pr" "$pr_json" "$file_own" "$stored"; then
+    echo "pr-checklist: failed to update: #$pr" >&2
+    exit 1
+  fi
+  early=$outcome
+  # The loop starts from this body. Why: the one first fetched has no section, so
+  # it would look changed and be read once more for nothing.
+  pr_json="$(printf '%s\n%s\n' "$pr_json" "$result" | jq -cs '.[0] + {body: .[1].body}')" || exit 1
+fi
+
+self="$(jq -c '{number, state, baseRefName, mergedAt}' <<<"$pr_json")" || exit 1
+base="" merged='[]'
+if ! gather_siblings || ! gather_parents; then
+  # The run stops here, so the early write is reported now.
+  [ -z "$early" ] || report "$pr" "$early"
+  exit 1
+fi
+
+# The run's list, and the PRs it links. A list whose tasks match the newest one
+# already stored keeps its time. Why: a new one would change every section, so a
+# repeat run would edit bodies for nothing. <pr> counts as it was before the early
+# write: what this run wrote was not already stored.
+run="$(printf '%s\n%s\n' "$siblings" "$merged" | jq -cs --argjson record "$record" --argjson stored "$stored" \
+  --argjson file_own "$file_own" --argjson trusted "$trusted" --arg now "$now" \
+  --argjson self "$self" --arg base "$base" "$JQ_DEFS"'
+  landed_heads(.[1]; $base) as $heads
+  | .[0]
+  | latest_list([.[] | read_record(.body)] + [$stored | values]) as $previous
+  | ([.[] | {number, state, baseRefName, mergedAt} + (read_record(.body) | {covers, partial})]
+     + [$self
+        | select($trusted and .state != "CLOSED")
+        | . + (($file_own // $stored) | {covers, partial})]
+     | sort_by(.number)
+     | map({number, state: link_state(.; $heads; $base), covers, partial})) as $prs
+  | merge_list(
+      if $record == null then $previous
+      else {initiative: $record.initiative, at: $now, tasks: $record.tasks}
+      end;
+      $prs) as $list
+  | {list: (if $record != null and $previous != null
+               and ($previous.tasks | normal_tasks) == $list.tasks
+            then $list + {at: $previous.at}
+            else $list
+            end),
+     $prs}
+')" || exit 1
+list="$(jq -c .list <<<"$run")" || exit 1
+prs="$(jq -c .prs <<<"$run")" || exit 1
+
+numbers="$(jq -r '.[].number' <<<"$siblings")" || exit 1
+failed=""
+for n in $pr $numbers; do
+  if [ "$n" = "$pr" ]; then
+    json=$pr_json own=$file_own fallback=$stored
+  else
+    json="$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$siblings")" || exit 1
+    own=null fallback=null
+  fi
+  if ! sync_pr "$n" "$json" "$own" "$fallback"; then
+    failed="$failed #$n"
+    continue
+  fi
+  if [ "$n" = "$pr" ] && [ "$early" = updated ] && [ "$outcome" = unchanged ]; then
+    outcome=updated
+  fi
+  report "$n" "$outcome"
+done
+if [ -n "$failed" ]; then
+  echo "pr-checklist: failed to update:$failed" >&2
+  exit 1
+fi

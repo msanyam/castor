@@ -34,7 +34,7 @@ git fetch superpowers
 git merge superpowers/main
 ```
 
-Upstream files castor edits in place: hooks/session-start, skills/brainstorming/SKILL.md, skills/brainstorming/scripts/server.cjs, skills/requesting-code-review/SKILL.md, skills/using-castor/SKILL.md (the directory was renamed from skills/using-superpowers with `git mv`, so upstream merges follow the rename), skills/writing-plans/SKILL.md, skills/writing-skills/SKILL.md, skills/subagent-driven-development/SKILL.md, skills/using-git-worktrees/SKILL.md, tests/brainstorm-server/branding.test.js, tests/hooks/test-session-start.sh, tests/claude-code/run-skill-tests.sh, skills/diagnose-castor/**, tests/diagnose-castor/**, `.github/ISSUE_TEMPLATE/diagnosis_report.md`, `.gitignore`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, README.md, AGENTS.md.
+Upstream files castor edits in place: hooks/session-start, skills/brainstorming/SKILL.md, skills/brainstorming/scripts/server.cjs, skills/requesting-code-review/SKILL.md, skills/using-castor/SKILL.md (the directory was renamed from skills/using-superpowers with `git mv`, so upstream merges follow the rename), skills/writing-plans/SKILL.md, skills/writing-skills/SKILL.md, skills/subagent-driven-development/SKILL.md, skills/using-git-worktrees/SKILL.md, skills/finishing-a-development-branch/SKILL.md, skills/verification-before-completion/SKILL.md, tests/brainstorm-server/branding.test.js, tests/hooks/test-session-start.sh, tests/claude-code/run-skill-tests.sh, skills/diagnose-castor/**, tests/diagnose-castor/**, `.github/ISSUE_TEMPLATE/diagnosis_report.md`, `.gitignore`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, README.md, AGENTS.md.
 
 Conflict rules:
 
@@ -75,6 +75,7 @@ bash tests/castor/test-castor-config.sh
 bash tests/castor/test-worktree-scripts.sh
 bash tests/castor/test-contract.sh
 bash tests/castor/test-base-branch.sh
+bash tests/castor/test-pr-checklist.sh
 bash tests/castor/test-ledger-append.sh
 bash tests/castor/test-history-dirs.sh
 bash tests/castor/test-stale-scan.sh

@@ -34,7 +34,7 @@ First prompt line: `mode=plan spec=<abs path>` or `mode=map range=<A>...<B>`. An
 
 ### Map mode
 
-1. Use `git diff --name-status <range>` for the tree and `git diff <range>` for the stacks. The range is `<A>...<B>` (three dots, so the diff starts at the merge-base).
+1. Use `git diff --name-status <range>` for the tree and `git diff <range>` for the stacks. The range is `<A>...<B>` (three dots, so the diff starts at the merge-base). Read every code file you trace at the range's end commit `<B>` (`git show <B>:<path>`, `git grep -n <pattern> <B>`), never from the working tree. Why: the PR chore runs this mode while the user keeps editing, and an uncommitted edit would put calls in the LLD that the PR does not hold.
 2. Draw one tree per entry point the diff adds or changes. Trace through unchanged code too, as unmarked lines. Why: a duplicate fetch or a held connection often sits in the half of the path the diff didn't touch.
 3. Every existing function a new or changed line calls appears in the call-stack tree as an unmarked line. Why: reviewers judge reused callees, and a callee missing from the tree goes unread.
 4. Read the SQL from the code, not from method names. Why: a name like `get_user` hides a `SELECT *` or a second query.
