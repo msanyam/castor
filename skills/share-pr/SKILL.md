@@ -38,7 +38,7 @@ gh pr view --json number,title,body,state,url,baseRefName,headRefOid
 
 For an update, pick the path now:
 
-- **Incremental**, the default, when the body holds all of `## Summary`, `## Problem`, `## Goals`, `## Architecture`, `## LLD` and `## Test plan`, and `prev` is an ancestor of `HEAD` (`git merge-base --is-ancestor <prev> HEAD`). Why: the source skill found that rebuilding the body from the full history on every update costs the whole diff read and adds nothing the body lacks.
+- **Incremental**, the default, when the body holds all of `## Summary`, `## Goals`, `## Architecture`, `## LLD` and `## Test plan`, and `prev` is an ancestor of `HEAD` (`git merge-base --is-ancestor <prev> HEAD`). Why: the source skill found that rebuilding the body from the full history on every update costs the whole diff read and adds nothing the body lacks.
 - **Full refresh** when a section is missing, `prev` is not an ancestor (the branch was rewritten), the body looks unrelated to the branch, or the human asks for a rewrite. Why: a PR opened before the LLD existed would otherwise never get one.
 
 ## 3. Push, and write the body parts, together
@@ -71,7 +71,7 @@ Then wait for everything launched.
 gh pr create --draft --base <base> --title "$(cat <title-file>)" --body-file <body-file>
 ```
 
-4. Print the PR URL.
+4. Add the PR's own link to the Summary block, then print the PR URL.
 
 ## 5. Update
 
@@ -94,22 +94,22 @@ In a body rewrite, keep the `castor-tasks:start` to `castor-tasks:end` block. Wh
 
 ## Body
 
-Make one directory with `mktemp -d`, then write the title to `<dir>/title` (`<title-file>`) and the body to `<dir>/body.md` (`<body-file>`) with the Write tool. Why: Write refuses to overwrite a file it has not read, so a file that `mktemp` creates first makes the write fail. If either Write fails, stop, report it and say the branch is already pushed; do not run `gh pr create` or `gh pr edit`. Why: the PR would open or change with a missing title or description. Pass them with `--body-file` and `--title "$(cat <title-file>)"`. After `gh` returns, success or not, `rm` both files and `rmdir` the directory. Never put the body or the title in a shell argument. Why: the body holds backticks, `$` and code fences from the LLD, and the title comes from commit and diff text, so shell interpolation corrupts them, or runs that text as commands.
+Make one directory with `mktemp -d`, then write the title to `<dir>/title` (`<title-file>`) and the body to `<dir>/body.md` (`<body-file>`) with the Write tool. Why: Write refuses to overwrite a file it has not read, so a file that `mktemp` creates first makes the write fail. If either Write fails, stop, report it and say the branch is already pushed; do not run `gh pr create` or `gh pr edit`. Why: the PR would open or change with a missing title or description. Pass them with `--body-file` and `--title "$(cat <title-file>)"`. After the last `gh` call, success or not, `rm` both files and `rmdir` the directory. Never put the body or the title in a shell argument. Why: the body holds backticks, `$` and code fences from the LLD, and the title comes from commit and diff text, so shell interpolation corrupts them, or runs that text as commands.
 
 Sections, in this order:
 
 ```markdown
 ## Summary
 
-<one or two sentences: what this PR does and why>
-
-## Problem
-
-<hld-writer's Problem, verbatim>
+<Why/What block>
 
 ## Goals
 
 <hld-writer's Goals, verbatim>
+
+## User stories
+
+<this PR's user stories>
 
 ## Architecture
 
@@ -124,7 +124,8 @@ Sections, in this order:
 - [ ] <manual steps a reviewer can do to confirm the behavior>
 ```
 
-- **Copy the writers' text as they wrote it.** Do not paraphrase or shorten it. Why: reviewers get the picture first, then the shape of the code.
+- **Summary block.** Before writing any body, Read `${CLAUDE_PLUGIN_ROOT}/shared/pr-summary.md` and follow it. Why: people copy it into chat.
+- **Copy Goals, Architecture and LLD as the writers wrote them.** Do not paraphrase or shorten them. Why: reviewers get the picture first, then the shape of the code.
 - **Test plan is manual steps only.** Do not list automated checks or their results. Why: CI and hooks already ran them, so restating them is noise.
 - **No AI attribution** in the title or the body.
 - **If the body passes 65,536 characters**, trim the LLD, not the HLD. Drop its Contracts first, then shrink each call-stack tree to its entry line, and add one line under `## LLD` naming what was dropped. Why: the host rejects a longer body, and a silent trim reads as a complete LLD.

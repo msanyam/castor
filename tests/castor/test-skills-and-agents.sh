@@ -695,6 +695,81 @@ else
   fail "commit-and-share-pr says never to merge"
 fi
 
+# --- share-pr: the PR body opens with a Why/What block ---------------------
+# The user copies this block from the PR into a chat message, so its shape is
+# fixed in shared/pr-summary.md and share-pr points there.
+SUMMARY_REF="$REPO_ROOT/shared/pr-summary.md"
+SUMMARY_SHAPE='- <PR URL>
+
+- Why:
+  - <what was wrong or missing before this PR>
+- What:
+  - <what this PR changes>'
+
+shape="$(awk '/^```markdown$/{b=1; next} b && /^```$/{exit} b' "$SUMMARY_REF" 2>/dev/null)"
+if [ "$shape" = "$SUMMARY_SHAPE" ]; then
+  pass "shared/pr-summary.md fixes the block: PR link, then Why and What bullets"
+else
+  fail "shared/pr-summary.md fixes the block: PR link, then Why and What bullets"
+fi
+if line_has_all "$REPO_ROOT/skills/share-pr/SKILL.md" \
+    '${CLAUDE_PLUGIN_ROOT}/shared/pr-summary.md' 'Why:'; then
+  pass "share-pr reads shared/pr-summary.md"
+else
+  fail "share-pr reads shared/pr-summary.md"
+fi
+# The block's Why replaces Problem. Why: keeping it would say the same thing
+# twice in one PR body. Goals and user stories stay, one set per PR.
+SHARE_MD="$REPO_ROOT/skills/share-pr/SKILL.md"
+if ! grep -qF '## Problem' "$SHARE_MD"; then
+  pass "share-pr writes no Problem section"
+else
+  fail "share-pr writes no Problem section"
+fi
+for heading in '## Goals' '## User stories'; do
+  if grep -qx "$heading" "$SHARE_MD"; then
+    pass "share-pr's body has $heading"
+  else
+    fail "share-pr's body has $heading"
+  fi
+done
+if [ -f "$SUMMARY_REF" ] && line_has_all "$SUMMARY_REF" 'whole stack' 'Why:' \
+    && line_has_all "$SUMMARY_REF" 'Goals' 'User stories' 'this PR only' 'Why:'; then
+  pass "shared/pr-summary.md: the block covers the stack, Goals and user stories one PR"
+else
+  fail "shared/pr-summary.md: the block covers the stack, Goals and user stories one PR"
+fi
+if [ -f "$SUMMARY_REF" ] && line_has_all "$SUMMARY_REF" '1-3' 'one line' 'Why:'; then
+  pass "shared/pr-summary.md holds Why and What to 1-3 one-line bullets"
+else
+  fail "shared/pr-summary.md holds Why and What to 1-3 one-line bullets"
+fi
+# A full refresh after a rebase must not reword a block the body already holds.
+if [ -f "$SUMMARY_REF" ] && line_has_all "$SUMMARY_REF" 'full refresh included' 'start from the block' 'Why:'; then
+  pass "shared/pr-summary.md keeps an existing block's wording on every update"
+else
+  fail "shared/pr-summary.md keeps an existing block's wording on every update"
+fi
+# An incremental update runs no hld-writer, so an old body's prose is the only
+# record of the earlier work.
+if [ -f "$SUMMARY_REF" ] && line_has_all "$SUMMARY_REF" 'older body' 'build the block from' 'Why:'; then
+  pass "shared/pr-summary.md builds an older body's block from its own prose"
+else
+  fail "shared/pr-summary.md builds an older body's block from its own prose"
+fi
+# The file also holds the story rules, which apply when the block stays as is.
+if line_has_all "$SHARE_MD" 'Before writing any body' 'shared/pr-summary.md' 'Why:'; then
+  pass "share-pr reads shared/pr-summary.md before writing any body"
+else
+  fail "share-pr reads shared/pr-summary.md before writing any body"
+fi
+# A new PR has no URL until `gh pr create` returns, so the link needs an edit.
+if [ -f "$SUMMARY_REF" ] && line_has_all "$SUMMARY_REF" 'gh pr create' 'gh pr edit' 'Why:'; then
+  pass "shared/pr-summary.md adds a new PR's own link after gh pr create"
+else
+  fail "shared/pr-summary.md adds a new PR's own link after gh pr create"
+fi
+
 # --- gitmoji: one offline list, credited, read by both skills ----------------
 GITMOJI="$REPO_ROOT/shared/gitmoji.md"
 GITMOJI_LICENSE="$REPO_ROOT/shared/gitmoji.LICENSE"
