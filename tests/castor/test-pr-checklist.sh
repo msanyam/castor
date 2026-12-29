@@ -11,8 +11,6 @@
 # pass just because nothing was looked for.
 # PR_CHECKLIST overrides the script path, so a reconcile step can point it at a
 # deliberately broken copy to prove the tests can fail.
-# "test-pr-checklist.sh demo" prints two synced PR bodies, then both again after
-# one of the PRs merged, instead of testing.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -40,7 +38,7 @@ cat > "$TEST_ROOT/bin/gh" <<'FAKE_GH'
 set -u
 S="${FAKE_GH_STATE:?}"
 FIELDS=number,state,body,baseRefName,headRefName,isCrossRepository,author,mergedAt
-PARENT_FIELDS=number,baseRefName,headRefName,isCrossRepository,author,mergedAt
+PARENT_FIELDS=baseRefName,headRefName,isCrossRepository,mergedAt
 printf '%s\n' "$*" >> "$S/calls.log"
 
 reject() {
@@ -107,7 +105,7 @@ case "${1:-} ${2:-}" in
       if [ -f "$S/search-lags" ]; then
         echo '[]'
       else
-        list "$FIELDS" '.body | contains($term)' --arg term "$term"
+        list "$FIELDS" '.body | contains($term)' --arg term "$term" | jq -c '.[:100]'
       fi
     elif [ "$#" -eq 8 ] && [ "$3 $4 $5 $6 $7 $8" = "--state all --limit 30 --json $FIELDS" ]; then
       maybe_fail "$@"
@@ -378,7 +376,6 @@ edited_before_listing() { # <n>
     END { exit found ? 0 : 1 }' "$FAKE_GH_STATE/calls.log"
 }
 out_is() { [ "$OUT" = "$1" ]; }
-line_matches() { body_jq "$1" '.lines | any(test($re))' --arg re "$2"; } # <n> <regex>
 
 # --- landed helpers -------------------------------------------------------------
 # Merge times after MERGED_AT, in order.
@@ -506,14 +503,14 @@ test_sync_without_file_reuses_record_and_is_unchanged() {
   run sync 7 "$REC"
   check "first run exit 0" rc_is 0
   check "old time planted" backdate 7
-  cp "$FAKE_GH_STATE/prs/7.json" "$CASE/before.json"
+  keep 7
   clear_calls
   run sync 7
   check "exit 0" rc_is 0
   check "stdout unchanged #7" out_has "pr-checklist: unchanged #7"
   check "nothing updated" out_lacks "pr-checklist: updated"
   check "no pr edit" not_edited
-  check "stored PR unchanged" cmp -s "$CASE/before.json" "$FAKE_GH_STATE/prs/7.json"
+  check "stored PR unchanged" untouched 7
   finish "test_sync_without_file_reuses_record_and_is_unchanged"
 }
 
@@ -665,12 +662,22 @@ test_sync_body_at_limit_is_written_and_one_over_is_skipped() {
   check "at the limit: exit 0" rc_is 0
   check "at the limit: updated" out_has "pr-checklist: updated #7"
   check "at the limit: 65536 characters" body_jq 7 '(.body | length) == 65536'
+  # One character after the section and a title change of equal length: the
+  # rewrite would be 65537.
+  edit_body 7 '. + "x"'
+  check "planted: 65537 characters" body_jq 7 '(.body | length) == 65537'
+  keep 7
   clear_calls
-  record "$INIT" "$(jq -c '.[3].title += "ss"' <<<"$SLICES")" '["Slice 2"]'
+  record "$INIT" "$(jq -c '.[3].title += "z"' <<<"$SLICES")" '["Slice 2"]'
   run sync 7 "$REC"
   check "over: exit 0" rc_is 0
   check "over: warning" err_has "pr-checklist: skipped #7: body over 65536 characters"
-  check "over: no pr edit" not_edited
+  check "over: no pr edit" untouched 7
+  # The control: without that character the same change fits.
+  edit_body 7 '.[:-1]'
+  run sync 7 "$REC"
+  check "control: updated" out_has "pr-checklist: updated #7"
+  check "control: 65536 characters" body_jq 7 '(.body | length) == 65536'
   finish "test_sync_body_at_limit_is_written_and_one_over_is_skipped"
 }
 
@@ -877,14 +884,14 @@ test_second_run_with_same_file_does_not_edit() {
   run sync 7 "$REC"
   check "first run exit 0" rc_is 0
   check "old time planted" backdate 7
-  cp "$FAKE_GH_STATE/prs/7.json" "$CASE/before.json"
+  keep 7
   clear_calls
   run sync 7 "$REC"
   check "exit 0" rc_is 0
   check "stdout unchanged #7" out_has "pr-checklist: unchanged #7"
   check "nothing updated" out_lacks "pr-checklist: updated"
   check "no pr edit" not_edited
-  check "stored time kept" cmp -s "$CASE/before.json" "$FAKE_GH_STATE/prs/7.json"
+  check "stored time kept" untouched 7
   finish "test_second_run_with_same_file_does_not_edit"
 }
 
@@ -1221,8 +1228,7 @@ test_unknown_base_exits_1() {
   no_origin_head
   run sync 7
   check "exit 1" rc_is 1
-  check "names base_branch" err_contains "base_branch"
-  check "names set-head" err_contains "git remote set-head"
+  check "failure line" err_has "pr-checklist: base branch unknown, see the error above. If none is configured, set base_branch in .claude/castor.yaml or run: git remote set-head origin -a"
   check "no pr edit" not_edited
   check "#7 unchanged" untouched 7
   check "#8 unchanged" untouched 8
@@ -1627,7 +1633,9 @@ sync_while_sibling_changes() {
   check "exit 0" rc_is 0
   check "#8 was read again" called "pr view 8 --json body"
   check "no pr edit 8" no_call '^pr edit 8 '
-  check "reported unchanged" out_has "pr-checklist: unchanged #8"
+  check "reported as skipped" err_has \
+    "pr-checklist: skipped #8: record removed or changed during the run"
+  check "no stdout line for #8" out_lacks "#8"
   check "body as the hand edit left it" body_is 8 "$1"
 }
 
@@ -1941,8 +1949,7 @@ test_reused_slice_id_is_not_ticked() {
   check "#8 record follows" record_jq 8 '.covers == [{id: "Foo", title: "Foo"}]'
 
   local tasks
-  tasks="$(jq -r .body "$FAKE_GH_STATE/prs/7.json" | grep '^<!-- castor-tasks {' \
-    | sed -e 's/^<!-- castor-tasks //' -e 's/ -->$//' | jq -c .tasks)"
+  tasks="$(record_jq 7 .tasks)"
   record "$INIT" "${tasks:-[]}" '["Slice 1"]'
   run sync 7 "$REC"
   check "a record built from that list: exit 0" rc_is 0
@@ -1966,8 +1973,7 @@ test_readded_task_with_taken_title_id_gets_suffix() {
   check "#8 record follows" record_jq 8 '.covers == [{id: "Foo (2)", title: "Foo"}]'
 
   local tasks
-  tasks="$(jq -r .body "$FAKE_GH_STATE/prs/7.json" | grep '^<!-- castor-tasks {' \
-    | sed -e 's/^<!-- castor-tasks //' -e 's/ -->$//' | jq -c .tasks)"
+  tasks="$(record_jq 7 .tasks)"
   record "$INIT" "${tasks:-[]}" '["Slice 1"]'
   run sync 7 "$REC"
   check "a record built from that list: exit 0" rc_is 0
@@ -2106,54 +2112,898 @@ test_code_span_or_unclosed_comment_hides_no_heading() {
   finish "test_code_span_or_unclosed_comment_hides_no_heading"
 }
 
-# --- demo -----------------------------------------------------------------------
-# Two PRs of one initiative, synced against the fake gh, for a human to read:
-# both open, then #101 merged into main and #102 synced again.
-demo_sync() { # <n> [record.json]
-  run sync "$@"
-  printf '$ pr-checklist sync %s%s   (exit %s)\n%s\n' "$1" "${2:+ record.json}" "$RC" "$OUT"
-  [ -z "$ERR" ] || printf '%s\n' "$ERR"
-  [ "$RC" -eq 0 ]
+# --- record validation helpers ----------------------------------------------------
+# Initiative values that are not a plain repo-relative path.
+BAD_PATHS=(
+  '/docs/i/tasks.md'
+  'docs/a"b/tasks.md' "docs/a'b/tasks.md" 'docs/a`b/tasks.md' 'docs/$(id)/tasks.md'
+  'docs/a\b/tasks.md' 'docs/a<b/tasks.md' 'docs/a>b/tasks.md'
+  $'docs/a\nb/tasks.md' $'docs/a\rb/tasks.md' $'docs/a\tb/tasks.md'
+  $'docs/a\001b/tasks.md' $'docs/a\177b/tasks.md' $'docs/i/tasks.md\n'
+  'docs//tasks.md' 'docs/i/' './docs/tasks.md' 'docs/./tasks.md'
+  '../tasks.md' 'docs/../tasks.md' 'docs/..' '.' '..'
+)
+
+# damage <n> <jq filter over the stored record>: a hand edit of the hidden line.
+damage() {
+  edit_body "$1" 'split("\n") | map(if startswith("<!-- castor-tasks {")
+    then "<!-- castor-tasks "
+      + (ltrimstr("<!-- castor-tasks ") | rtrimstr(" -->") | fromjson | '"$2"' | tojson)
+      + " -->"
+    else . end) | join("\n")'
 }
 
-demo_bodies() {
-  local n
-  for n in 101 102; do
-    printf '\n===== body of #%s =====\n' "$n"
-    jq -r .body "$FAKE_GH_STATE/prs/$n.json"
+# cut_record <n>: the record line stops in the middle.
+cut_record() { edit_body "$1" 'sub("\"covers\":.*-->"; "\"cov")'; }
+
+# recordless_body <prose>: both markers and no record line between them.
+recordless_body() {
+  printf '## Summary\n\n%s\n\n%s\n## Tasks\n\nSTALE VISIBLE LINE\n%s\n' "$1" "$START" "$END"
+}
+
+# --- record validation cases ------------------------------------------------------
+
+test_record_file_with_unsafe_initiative_exits_2() {
+  begin
+  local orig=$'## Summary\n\nx\n' path label
+  for path in "" "${BAD_PATHS[@]}"; do
+    new_case
+    put_pr 7 "$orig"
+    record "$path" "$SLICES" '["Slice 2"]'
+    run sync 7 "$REC"
+    label="$(printf '%q' "$path")"
+    check "$label: exit 2 (got $RC)" rc_is 2
+    check "$label: names the rule" err_contains "initiative must be"
+    check "$label: no pr edit" not_edited
+    check "$label: body unchanged" body_is 7 "$orig"
   done
+  finish "test_record_file_with_unsafe_initiative_exits_2"
 }
 
-demo() {
-  local n slice
+test_stored_record_with_unsafe_initiative_is_unreadable() {
+  begin
+  local path label
+  for path in "${BAD_PATHS[@]}"; do
+    new_case
+    put_pr 7 "$(member_body 7 '["Slice 2"]' "$SLICES" "$OLD_AT" '[]' "$path")"
+    keep 7
+    run sync 7
+    label="$(printf '%q' "$path")"
+    check "$label: exit 0 (got $RC)" rc_is 0
+    check "$label: unreadable" err_has "pr-checklist: skipped #7: unreadable record"
+    check "$label: not edited" untouched 7
+  done
+  finish "test_stored_record_with_unsafe_initiative_is_unreadable"
+}
+
+test_repo_relative_initiative_is_accepted() {
+  begin
+  local path
+  for path in 'tasks.md' '.claude/plans/x.md' 'docs/..hidden/a..b/tasks.md' \
+    'docs/.../tasks.md' 'docs/my plans (v2)/tasks.md' 'packages/@scope/x/tasks.md' \
+    'docs/issue #12/tasks.md' 'docs/a&b;c|d/tasks.md' 'docs/café/tasks.md'; do
+    new_case
+    put_pr 7 $'## Summary\n\nx\n'
+    record "$path" "$SLICES" '["Slice 2"]'
+    run sync 7 "$REC"
+    check "[$path] exit 0" rc_is 0
+    check "[$path] stored as given" record_jq 7 '.initiative == $want' --arg want "$path"
+    clear_calls
+    run sync 7
+    check "[$path] stored record reads" out_has "pr-checklist: unchanged #7"
+    check "[$path] no second edit" not_edited
+  done
+  finish "test_repo_relative_initiative_is_accepted"
+}
+
+test_record_line_writes_initiative_unescaped() {
   begin
   new_case
-  put_pr 101 $'## Summary\n\nAdds the CSV export endpoint.\n\n## Testing\n\nUnit tests.\n'
-  put_pr 102 $'## Summary\n\nAdds the download button.\n\n## Testing\n\nUnit tests.\n'
-  for n in 101 102; do
-    slice="Slice 2"
-    [ "$n" -eq 101 ] || slice="Slice 3"
-    record "$INIT" "$(jq -c '.[0].done = true' <<<"$SLICES")" "[\"$slice\"]"
-    demo_sync "$n" "$REC" || return 1
-  done
-  demo_bodies
-  printf '\n##### #101 merged into main #####\n\n'
-  mark_merged 101 "$MERGED_AT" || return 1
-  demo_sync 102 || return 1
-  demo_bodies
-  for n in 101 102; do
-    line_matches "$n" '^- \[x\] Slice 2: Export endpoint · ' >/dev/null || {
-      echo "demo: #$n does not show the merged PR's task ticked" >&2
-      return 1
-    }
-  done
-  [ ! -s "$FAKE_GH_REJECTED" ] || { echo "demo: gh calls outside the contract" >&2; return 1; }
+  local path='packages/@scope/x#1/tasks.md' title='bump <T> of @octo-example #5'
+  put_pr 7 $'## Summary\n\nx\n'
+  record "$path" "$(jq -nc --arg t "$title" '[{id: "Slice 1", title: $t}]')" '["Slice 1"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "path as is" body_jq 7 "$RECORD_LINE | contains(\$want)" \
+    --arg want "\"initiative\":\"$path\""
+  check "the rest stays escaped" body_jq 7 "$RECORD_LINE"'
+    | sub("\"initiative\":\"[^\"]*\""; "") | .[4:-3] | test("[<>@#]") | not'
+  check "key order" record_jq 7 \
+    'keys_unsorted == ["initiative", "at", "tasks", "covers", "partial"]'
+  check "title stored exactly" record_jq 7 '.tasks[0].title == $t' --arg t "$title"
+  finish "test_record_line_writes_initiative_unescaped"
 }
 
-if [ "${1:-}" = demo ]; then
-  demo
-  exit
-fi
+test_search_finds_sibling_of_path_with_at_and_hash() {
+  begin
+  new_case
+  local path='packages/@scope/x#1/tasks.md' n
+  # #8 is written by the script itself, then pushed out of the recent list.
+  put_pr 8 $'## Summary\n\nx\n'
+  record "$path" "$SLICES" '["Slice 3"]'
+  run sync 8 "$REC"
+  check "#8 written: exit 0" rc_is 0
+  for n in $(seq 100 129); do put_pr "$n" "unrelated"; done
+  put_pr 7 $'## Summary\n\nx\n'
+  record "$path" "$SLICES" '["Slice 2"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "#8 linked" has_line 7 "- [ ] Slice 3: Download button · #8 in review"
+  check "#8 rewritten" has_line 8 "- [ ] Slice 2: Export endpoint · #7 in review"
+  finish "test_search_finds_sibling_of_path_with_at_and_hash"
+}
+
+test_damaged_stored_record_is_unreadable() {
+  begin
+  local change
+  for change in 'del(.initiative)' '.initiative = ""' \
+    'del(.at)' '.at = "yesterday"' '.at = "2020-01-01"' '.at = 1577836800' \
+    '.at = "2020-01-01T00:00:00+00:00"' '.at = "2020-01-01T00:00:00.5Z"' \
+    '.at = "2020-01-01T00:00:00Z "' \
+    '.tasks = []' '.tasks[0].id = ""' '.tasks[0].id = 1' '.tasks[1].id = .tasks[0].id' \
+    '.tasks[0].title = ""' 'del(.tasks[0].title)' \
+    'del(.covers)' '.covers = "Slice 2"' '.covers = ["Slice 2"]' 'del(.covers[0].title)' \
+    'del(.partial)' '.partial = [{id: 1, title: "x"}]'; do
+    new_case
+    put_pr 7 "$(member_body 7 '["Slice 2"]')"
+    put_pr 8 "$(member_body 8 '["Slice 3"]')"
+    damage 7 "$change"
+    keep 7 8
+    run sync 7
+    check "[$change] exit 0 (got $RC)" rc_is 0
+    check "[$change] unreadable" err_has "pr-checklist: skipped #7: unreadable record"
+    check "[$change] #7 not edited" untouched 7
+    check "[$change] #8 not edited" untouched 8
+  done
+  finish "test_damaged_stored_record_is_unreadable"
+}
+
+test_record_line_with_trailing_blanks_is_read() {
+  begin
+  new_case
+  put_pr 7 "$(member_body 7 '["Slice 2"]')"
+  edit_body 7 'sub(" -->\n## Tasks"; " --> \t \n## Tasks")'
+  check "planted" body_has 7 $' --> \t \n'
+  run sync 7
+  check "exit 0" rc_is 0
+  check "read and rewritten" out_has "pr-checklist: updated #7"
+  check "coverage kept" record_jq 7 '[.covers[].id] == ["Slice 2"]'
+  finish "test_record_line_with_trailing_blanks_is_read"
+}
+
+test_damaged_sibling_list_does_not_spread() {
+  begin
+  new_case
+  put_pr 7 "$(member_body 7 '["Slice 2"]')"
+  put_pr 8 "$(member_body 8 '["Slice 3"]' \
+    "$(jq -c '. + [{id: "Slice 5", title: "Injected title"}]' <<<"$SLICES")")"
+  # As a string it would sort after every real time and win as the newest list.
+  damage 8 '.at = "9999"'
+  put_pr 9 "$(member_body 9 '["Slice 4"]')"
+  keep 8
+  run sync 7
+  check "exit 0" rc_is 0
+  check "warning" err_has "pr-checklist: skipped #8: unreadable record"
+  check "not on #7" body_lacks 7 "Injected title"
+  check "not on #9" body_lacks 9 "Injected title"
+  check "#8 not linked" body_lacks 7 "#8"
+  check "#8 not edited" untouched 8
+  check "healthy sibling linked" has_line 7 "- [ ] Slice 4: Email delivery · #9 in review"
+  finish "test_damaged_sibling_list_does_not_spread"
+}
+
+# --- unreadable record cases ------------------------------------------------------
+
+test_sync_without_file_on_unreadable_record_warns() {
+  begin
+  local kind
+  for kind in "no record line" "cut record line"; do
+    new_case
+    if [ "$kind" = "no record line" ]; then
+      put_pr 7 "$(recordless_body x)"
+    else
+      put_pr 7 "$(member_body 7 '["Slice 2"]')"
+      cut_record 7
+    fi
+    put_pr 8 "$(member_body 8 '["Slice 3"]')"
+    keep 7 8
+    run sync 7
+    check "$kind: exit 0" rc_is 0
+    check "$kind: warning" err_has "pr-checklist: skipped #7: unreadable record"
+    check "$kind: not reported as no checklist" out_lacks "no checklist"
+    check "$kind: #7 not edited" untouched 7
+    check "$kind: #8 not edited" untouched 8
+  done
+  finish "test_sync_without_file_on_unreadable_record_warns"
+}
+
+test_sync_with_file_rewrites_unreadable_record() {
+  begin
+  local kind
+  for kind in "no record line" "cut record line"; do
+    new_case
+    if [ "$kind" = "no record line" ]; then
+      put_pr 7 "$(recordless_body x)"
+    else
+      put_pr 7 "$(member_body 7 '["Slice 3"]')"
+      cut_record 7
+    fi
+    record "$INIT" "$SLICES" '["Slice 2"]'
+    run sync 7 "$REC"
+    check "$kind: exit 0" rc_is 0
+    check "$kind: updated" out_has "pr-checklist: updated #7"
+    check "$kind: one section" one_section 7
+    check "$kind: old text gone" body_lacks 7 "STALE VISIBLE LINE"
+    check "$kind: new coverage" record_jq 7 '[.covers[].id] == ["Slice 2"]'
+  done
+  finish "test_sync_with_file_rewrites_unreadable_record"
+}
+
+test_coverage_less_file_on_damaged_record_exits_2() {
+  begin
+  new_case
+  put_pr 7 "$(member_body 7 '["Slice 2"]')"
+  damage 7 '.at = "yesterday"'
+  refused "damaged record"
+  finish "test_coverage_less_file_on_damaged_record_exits_2"
+}
+
+test_unreadable_sibling_naming_the_path_is_warned_and_skipped() {
+  begin
+  local state at
+  for state in OPEN MERGED; do
+    new_case
+    at=""
+    [ "$state" != MERGED ] || at="$MERGED_AT"
+    put_pr 7 "$(member_body 7 '["Slice 2"]')"
+    put_pr 8 "$(member_body 8 '["Slice 3"]')" "$state" main branch-8 false me "$at"
+    damage 8 'del(.partial)'
+    put_pr 9 "$(member_body 9 '["Slice 4"]')"
+    put_pr 10 "$(recordless_body "Part of $INIT.")" "$state" main branch-10 false me "$at"
+    keep 8 10
+    run sync 7
+    check "$state: exit 0" rc_is 0
+    check "$state: #8 warned" err_has "pr-checklist: skipped #8: unreadable record"
+    check "$state: #10 warned" err_has "pr-checklist: skipped #10: unreadable record"
+    check "$state: #8 not edited" untouched 8
+    check "$state: #10 not edited" untouched 10
+    check "$state: others still updated" out_is \
+      $'pr-checklist: updated #7\npr-checklist: updated #9'
+  done
+  finish "test_unreadable_sibling_naming_the_path_is_warned_and_skipped"
+}
+
+test_unreadable_body_elsewhere_fork_or_closed_is_silent() {
+  begin
+  new_case
+  put_pr 7 "$(member_body 7 '["Slice 2"]')"
+  put_pr 8 "$(recordless_body "Another piece of work.")"
+  put_pr 9 "$(recordless_body "Part of $INIT.")" OPEN main their-branch true stranger
+  put_pr 10 "$(recordless_body "Part of $INIT.")" OPEN main my-branch true me
+  put_pr 11 "$(recordless_body "Part of $INIT.")" CLOSED
+  put_pr 12 "## Summary"$'\n\n'"Part of $INIT."$'\n'
+  put_pr 13 "$(member_body 13 '["Slice 3"]')"
+  keep 8 9 10 11 12
+  run sync 7
+  check "exit 0" rc_is 0
+  check "no warning" [ -z "$ERR" ]
+  local n
+  for n in 8 9 10 11 12; do check "#$n not edited" untouched "$n"; done
+  check "only the healthy pair written" out_is \
+    $'pr-checklist: updated #7\npr-checklist: updated #13'
+  finish "test_unreadable_body_elsewhere_fork_or_closed_is_silent"
+}
+
+test_sibling_record_turned_unreadable_during_run_is_skipped() {
+  begin
+  new_case
+  sync_while_sibling_changes \
+    "$(member_body 8 '["Slice 3"]' | sed 's/"partial":\[\]} -->/"partial":[ -->/')"
+  finish "test_sibling_record_turned_unreadable_during_run_is_skipped"
+}
+
+test_sibling_markers_broken_during_run_keep_their_message() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  put_pr 8 "$(member_body 8 '["Slice 3"]')"
+  printf '## Summary\n\n%s\nhalf a section\n' "$START" > "$FAKE_GH_STATE/next-body-8"
+  record "$INIT" "$SLICES" '["Slice 2"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "broken markers" err_has "pr-checklist: skipped #8: broken markers"
+  check "not the removed-record message" \
+    [ -z "$(printf '%s\n' "$ERR" | grep -F 'record removed')" ]
+  check "no pr edit 8" no_call '^pr edit 8 '
+  finish "test_sibling_markers_broken_during_run_keep_their_message"
+}
+
+test_synced_pr_block_removed_during_run_is_restored() {
+  begin
+  new_case
+  local newer=$'## Summary\n\nI took the checklist out.\n'
+  put_pr 7 "$(member_body 7 '["Slice 2"]')"
+  printf '%s' "$newer" > "$FAKE_GH_STATE/next-body-7"
+  run sync 7
+  check "exit 0" rc_is 0
+  check "updated" out_has "pr-checklist: updated #7"
+  check "section restored after the hand edit" appended_after 7 "$newer"
+  check "stored coverage" record_jq 7 '[.covers[].id] == ["Slice 2"]'
+  check "no warning" [ -z "$ERR" ]
+  finish "test_synced_pr_block_removed_during_run_is_restored"
+}
+
+test_synced_pr_moved_to_another_initiative_during_run_is_skipped() {
+  begin
+  new_case
+  local newer
+  newer="$(member_body 7 '["Slice 2"]' "$SLICES" "$OLD_AT" '[]' 'docs/projects/other/tasks.md')"
+  put_pr 7 "$(member_body 7 '["Slice 2"]')"
+  printf '%s' "$newer" > "$FAKE_GH_STATE/next-body-7"
+  run sync 7
+  check "exit 0" rc_is 0
+  check "warning" err_has "pr-checklist: skipped #7: record removed or changed during the run"
+  check "no pr edit" not_edited
+  check "body as the hand edit left it" body_is 7 "$newer"
+  finish "test_synced_pr_moved_to_another_initiative_during_run_is_skipped"
+}
+
+# --- matching cases ---------------------------------------------------------------
+# In the run's list T1 is gone and T2 took its title, so the entry {T1, Schema}
+# lands on T2 by title and {T2, Docs} lands on it by id.
+SPLIT_TASKS='[{"id":"T1","title":"Schema"},{"id":"T2","title":"Docs"}]'
+JOINED_TASKS='[{"id":"T2","title":"Schema"},{"id":"T3","title":"API"}]'
+
+test_task_both_covered_and_partial_is_only_partial() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  merged_pr 8 "$(member_body 8 '["T1"]' "$SPLIT_TASKS" "$OLD_AT" '["T2"]')" "$MERGED_AT"
+  record "$INIT" "$JOINED_TASKS" '["T3"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "linked, not ticked" has_line 7 "- [ ] T2: Schema · #8"
+  check "count" has_line 7 "**T3 · csv-export** (0 of 2 done)"
+  check "part mark on #8" has_line 8 "- [ ] T2: Schema · **this PR (part)**"
+  check "stored as partial only" record_jq 8 \
+    '.covers == [] and .partial == [{id: "T2", title: "Schema"}]'
+  # The stored record must be accepted when it comes back as a record file.
+  record "$INIT" "$(record_jq 8 .tasks)" "$(record_jq 8 '[.covers[].id]')" \
+    "$(record_jq 8 '[.partial[].id]')"
+  run sync 8 "$REC"
+  check "fed back: exit 0 (got $RC)" rc_is 0
+  finish "test_task_both_covered_and_partial_is_only_partial"
+}
+
+test_two_stored_entries_on_one_task_are_listed_once() {
+  begin
+  local key
+  for key in covers partial; do
+    new_case
+    put_pr 7 $'## Summary\n\nx\n'
+    if [ "$key" = covers ]; then
+      put_pr 8 "$(member_body 8 '["T1","T2"]' "$SPLIT_TASKS")"
+    else
+      put_pr 8 "$(member_body 8 '[]' "$SPLIT_TASKS" "$OLD_AT" '["T1","T2"]')"
+    fi
+    record "$INIT" "$JOINED_TASKS" '["T3"]'
+    run sync 7 "$REC"
+    check "$key: exit 0" rc_is 0
+    check "$key: once in the record" record_jq 8 \
+      '.[$key] == [{id: "T2", title: "Schema"}]' --arg key "$key"
+  done
+  finish "test_two_stored_entries_on_one_task_are_listed_once"
+}
+
+test_file_entries_landing_on_one_task_are_reduced() {
+  begin
+  local covers partial want
+  while IFS='|' read -r covers partial want; do
+    new_case
+    put_pr 7 $'## Summary\n\nx\n'
+    record "$INIT" "$JOINED_TASKS" "$covers" "$partial"
+    run sync 7 "$REC"
+    check "$covers $partial: exit 0 (got $RC)" rc_is 0
+    check "$covers $partial: stored $want" record_jq 7 \
+      "[[.covers[].id], [.partial[].id]] == $want"
+  done <<'ROWS'
+[{"id":"T1","title":"Schema"},"T3"]|["T2"]|[["T3"],["T2"]]
+[{"id":"T1","title":"Schema"},"T2"]|[]|[["T2"],[]]
+["T3"]|[{"id":"T1","title":"Schema"},"T2"]|[["T3"],["T2"]]
+ROWS
+  finish "test_file_entries_landing_on_one_task_are_reduced"
+}
+
+test_title_only_match_needs_a_title_unique_in_its_own_record() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  merged_pr 8 "$(member_body 8 '["2.1"]' \
+    '[{"id":"1.1","title":"Add tests"},{"id":"2.1","title":"Add tests"}]')" "$MERGED_AT"
+  record "$INIT" '[{"id":"1.1","title":"Add tests"},{"id":"1.2","title":"Wire it"}]' '["1.2"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "1.1 unticked and unlinked" has_line 7 "- [ ] 1.1: Add tests"
+  check "2.1 appended and ticked" has_line 7 "- [x] 2.1: Add tests · #8"
+  check "count" has_line 7 "**1.2 · csv-export** (1 of 3 done)"
+  check "appended last" record_jq 7 '[.tasks[].id] == ["1.1", "1.2", "2.1"]'
+  check "#8 keeps its task" record_jq 8 '.covers == [{id: "2.1", title: "Add tests"}]'
+  check "#8 marks 2.1" has_line 8 "- [x] 2.1: Add tests · **this PR**"
+  check "#8 leaves 1.1" has_line 8 "- [ ] 1.1: Add tests"
+  clear_calls
+  run sync 7 "$REC"
+  check "second run edits nothing" not_edited
+  finish "test_title_only_match_needs_a_title_unique_in_its_own_record"
+}
+
+test_title_only_match_applies_when_own_record_lacks_the_title() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  put_pr 8 "$(member_body 8 '[{"id":"9.9","title":"Add tests"}]' \
+    '[{"id":"9.1","title":"Other work"}]')"
+  record "$INIT" '[{"id":"1.1","title":"Add tests"},{"id":"9.1","title":"Other work"}]' '["9.1"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "linked by title" has_line 7 "- [ ] 1.1: Add tests · #8 in review"
+  check "nothing appended" record_jq 7 '(.tasks | length) == 2'
+  finish "test_title_only_match_applies_when_own_record_lacks_the_title"
+}
+
+# --- saved entries in the record file ---------------------------------------------
+
+test_record_file_saved_entries_restore_a_lost_block() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  record "$INIT" "$(jq -c '.[:3]' <<<"$SLICES")" \
+    '[{"id":"Slice 9","title":"Retry queue"}]' '[{"id":"Slice 3","title":"Download button"}]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "updated" out_has "pr-checklist: updated #7"
+  check "unmatched entry appended" has_line 7 "- [ ] Slice 9: Retry queue · **this PR**"
+  check "partial entry" has_line 7 "- [ ] Slice 3: Download button · **this PR (part)**"
+  check "stored" record_jq 7 '
+    .covers == [{id: "Slice 9", title: "Retry queue"}]
+    and .partial == [{id: "Slice 3", title: "Download button"}]
+    and .tasks[3] == {id: "Slice 9", title: "Retry queue", done: false}'
+  keep 7
+  clear_calls
+  run sync 7 "$REC"
+  check "same file again: unchanged" out_has "pr-checklist: unchanged #7"
+  check "same file again: no edit" untouched 7
+  finish "test_record_file_saved_entries_restore_a_lost_block"
+}
+
+test_record_file_saved_entries_follow_the_match_order() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  # In order: a plain id, a renumbered slice, a reworded T4, a reused slice number.
+  record "$INIT" '[{"id":"Slice 1","title":"CSV writer"},
+    {"id":"Slice 2","title":"Export endpoint"},{"id":"Slice 3","title":"Download button"},
+    {"id":"T4","title":"Import rows in batches"}]' \
+    '["Slice 1",{"id":"Slice 2","title":"Download button"},{"id":"T4","title":"Import rows"}]' \
+    '[{"id":"Slice 2","title":"Foo"}]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "covered by title and id" record_jq 7 \
+    '(.covers | sort_by(.id)) == [{id: "Slice 1", title: "CSV writer"},
+      {id: "Slice 3", title: "Download button"}, {id: "T4", title: "Import rows in batches"}]'
+  check "reused number not matched" has_line 7 "- [ ] Slice 2: Export endpoint"
+  check "appended under its title" has_line 7 "- [ ] Foo · **this PR (part)**"
+  finish "test_record_file_saved_entries_follow_the_match_order"
+}
+
+test_record_file_bad_coverage_items_exit_2() {
+  begin
+  local orig=$'## Summary\n\nx\n' item key covers partial
+  for item in 1 null true '["Slice 1"]' '{}' '{"title":"CSV writer"}' '{"id":"Slice 1"}' \
+    '{"id":"","title":"CSV writer"}' '{"id":"Slice 1","title":""}' \
+    '{"id":1,"title":"CSV writer"}' '{"id":"Slice 1","title":null}' '"Slice 9"'; do
+    for key in covers partial; do
+      new_case
+      put_pr 7 "$orig"
+      # A good item beside the bad one: dropping the bad one would then succeed.
+      covers='["Slice 2"]' partial='[]'
+      if [ "$key" = covers ]; then covers="[\"Slice 2\",$item]"; else partial="[$item]"; fi
+      record "$INIT" "$SLICES" "$covers" "$partial"
+      run sync 7 "$REC"
+      check "$key $item: exit 2 (got $RC)" rc_is 2
+      check "$key $item: no pr edit" not_edited
+      check "$key $item: body unchanged" body_is 7 "$orig"
+    done
+  done
+  new_case
+  put_pr 7 "$orig"
+  record "$INIT" "$SLICES" '{"id":"Slice 1","title":"CSV writer"}'
+  run sync 7 "$REC"
+  check "covers not a list: exit 2 (got $RC)" rc_is 2
+  check "covers not a list: no pr edit" not_edited
+  finish "test_record_file_bad_coverage_items_exit_2"
+}
+
+# A saved entry whose title two tasks had carries "shared": true.
+test_shared_saved_entry_is_not_matched_by_title_alone() {
+  begin
+  new_case
+  local mine='[{"id":"1.1","title":"Add tests"},{"id":"1.2","title":"Wire it"}]'
+  # Merged, so a wrong title match would tick 1.1.
+  put_pr 7 $'## Summary\n\nx\n' MERGED main branch-7 false me "$MERGED_AT"
+  put_pr 8 "$(member_body 8 '["1.2"]' "$mine")"
+  record "$INIT" "$mine" '[{"id":"2.1","title":"Add tests","shared":true}]'
+  run sync 7 "$REC"
+  check "exit 0 (got $RC)" rc_is 0
+  check "1.1 unticked and unlinked" has_line 7 "- [ ] 1.1: Add tests"
+  check "2.1 appended" has_line 7 "- [x] 2.1: Add tests · **this PR**"
+  check "1.1 unticked on the sibling" has_line 8 "- [ ] 1.1: Add tests"
+  check "2.1 linked on the sibling" has_line 8 "- [x] 2.1: Add tests · #7"
+  check "stored without the flag" record_jq 7 '.covers == [{id: "2.1", title: "Add tests"}]'
+  check "no flag in #7" body_lacks 7 '"shared"'
+  check "no flag in #8" body_lacks 8 '"shared"'
+  clear_calls
+  run sync 7 "$REC"
+  check "second run edits nothing" not_edited
+  finish "test_shared_saved_entry_is_not_matched_by_title_alone"
+}
+
+test_shared_saved_entry_matches_by_id_and_title_then_id_then_appends() {
+  begin
+  local key tasks entry want
+  while IFS='|' read -r key tasks entry want; do
+    new_case
+    put_pr 7 $'## Summary\n\nx\n'
+    if [ "$key" = covers ]; then
+      record "$INIT" "$tasks" "[$entry]"
+    else
+      record "$INIT" "$tasks" '[]' "[$entry]"
+    fi
+    run sync 7 "$REC"
+    check "$key $entry: exit 0 (got $RC)" rc_is 0
+    check "$key $entry: [ids, tasks] == $want" record_jq 7 \
+      "[[.${key}[].id], [.tasks[].id]] == $want"
+    check "$key $entry: flag not stored" body_lacks 7 '"shared"'
+  done <<'ROWS'
+covers|[{"id":"1.1","title":"Add tests"},{"id":"2.1","title":"Add tests"}]|{"id":"2.1","title":"Add tests","shared":true}|[["2.1"],["1.1","2.1"]]
+covers|[{"id":"1.1","title":"Add tests"},{"id":"T9","title":"Renamed"}]|{"id":"T9","title":"Add tests","shared":true}|[["T9"],["1.1","T9"]]
+partial|[{"id":"1.1","title":"Add tests"}]|{"id":"2.1","title":"Add tests","shared":true}|[["2.1"],["1.1","2.1"]]
+covers|[{"id":"Slice 1","title":"CSV writer"}]|{"id":"Slice 9","title":"CSV writer","shared":true}|[["Slice 9"],["Slice 1","Slice 9"]]
+ROWS
+  finish "test_shared_saved_entry_matches_by_id_and_title_then_id_then_appends"
+}
+
+test_shared_value_other_than_true_counts_as_not_set() {
+  begin
+  local value
+  for value in false null '"true"' 1 '{}' '[true]'; do
+    new_case
+    put_pr 7 $'## Summary\n\nx\n'
+    record "$INIT" '[{"id":"1.1","title":"Add tests"}]' \
+      '[{"id":"2.1","title":"Add tests"}]'
+    jq --argjson value "$value" '.covers[0].shared = $value' "$REC" > "$CASE/shared.json"
+    run sync 7 "$CASE/shared.json"
+    check "$value: exit 0 (got $RC)" rc_is 0
+    check "$value: matched by title" record_jq 7 \
+      '.covers == [{id: "1.1", title: "Add tests"}] and (.tasks | length) == 1'
+  done
+  finish "test_shared_value_other_than_true_counts_as_not_set"
+}
+
+# Each change leaves one empty string in the stored coverage.
+EMPTY_COVERAGE=('.covers[0].id = ""' '.covers[0].title = ""'
+  '.partial = [{id: "", title: "Download button"}]' '.partial = [{id: "Slice 3", title: ""}]')
+
+test_stored_record_with_empty_coverage_field_is_unreadable() {
+  begin
+  local change
+  for change in "${EMPTY_COVERAGE[@]}"; do
+    new_case
+    put_pr 7 "$(member_body 7 '["Slice 2"]')"
+    damage 7 "$change"
+    keep 7
+    run sync 7
+    check "[$change] exit 0 (got $RC)" rc_is 0
+    check "[$change] unreadable" err_has "pr-checklist: skipped #7: unreadable record"
+    check "[$change] not edited" untouched 7
+  done
+  finish "test_stored_record_with_empty_coverage_field_is_unreadable"
+}
+
+test_sibling_with_empty_coverage_field_is_warned_and_skipped() {
+  begin
+  local change
+  for change in "${EMPTY_COVERAGE[@]}"; do
+    new_case
+    put_pr 7 "$(member_body 7 '["Slice 2"]')"
+    put_pr 8 "$(member_body 8 '["Slice 3"]')"
+    damage 8 "$change"
+    keep 8
+    run sync 7
+    check "[$change] exit 0 (got $RC)" rc_is 0
+    check "[$change] warning" err_has "pr-checklist: skipped #8: unreadable record"
+    check "[$change] #8 not edited" untouched 8
+    check "[$change] #8 not linked" body_lacks 7 "#8"
+  done
+  finish "test_sibling_with_empty_coverage_field_is_warned_and_skipped"
+}
+
+# --- closing references and the search limit --------------------------------------
+
+test_gh_and_url_closing_references_are_neutralised() {
+  begin
+  new_case
+  local url='https://github.com/acme-example/widgets.js' tasks
+  tasks="$(jq -nc --arg url "$url" '["fixes GH-12", "Closes gh-3", "RESOLVES: Gh-4",
+      "close \($url)/issues/7", "fixed: \($url)/pull/9."]
+    | to_entries | map({id: "Slice \(.key + 1)", title: .value})')"
+  put_pr 7 $'## Summary\n\nx\n'
+  record "$INIT" "$tasks" '["Slice 1"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "GH-n" has_line 7 '- [ ] Slice 1: `fixes` `GH-12` · **this PR**'
+  check "lower case" has_line 7 '- [ ] Slice 2: `Closes` `gh-3`'
+  check "mixed case with colon" has_line 7 '- [ ] Slice 3: `RESOLVES`: `Gh-4`'
+  check "issue URL" has_line 7 "- [ ] Slice 4: \`close\` \`$url/issues/7\`"
+  check "pull URL with colon" has_line 7 "- [ ] Slice 5: \`fixed\`: \`$url/pull/9\`."
+  check "record keeps the title" record_jq 7 '.tasks[0].title == "fixes GH-12"'
+  clear_calls
+  run sync 7
+  check "second run unchanged" out_has "pr-checklist: unchanged #7"
+  finish "test_gh_and_url_closing_references_are_neutralised"
+}
+
+test_references_that_close_nothing_are_left_as_written() {
+  begin
+  new_case
+  local url='https://github.com/acme-example/widgets'
+  put_pr 7 $'## Summary\n\nx\n'
+  record "$INIT" "$(jq -nc --arg url "$url" '["see GH-12", "see \($url)/issues/7",
+      "prefixes GH-1", "fixes \($url)/wiki/7"]
+    | to_entries | map({id: "Slice \(.key + 1)", title: .value})')" '["Slice 1"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "no keyword, GH-n" has_line 7 "- [ ] Slice 1: see GH-12 · **this PR**"
+  check "no keyword, URL" has_line 7 "- [ ] Slice 2: see $url/issues/7"
+  check "keyword inside a word" has_line 7 "- [ ] Slice 3: prefixes GH-1"
+  check "not an issue URL" has_line 7 "- [ ] Slice 4: fixes $url/wiki/7"
+  finish "test_references_that_close_nothing_are_left_as_written"
+}
+
+test_search_limit_of_100_is_reported() {
+  begin
+  local total n
+  local warning="pr-checklist: sibling search hit its 100 PR limit; older siblings may be missing"
+  for total in 100 99; do
+    new_case
+    put_pr 7 "$(member_body 7 '["Slice 2"]')"
+    put_pr 8 "$(member_body 8 '["Slice 3"]')"
+    # With #7 and #8 the search returns $total PRs. #500 is only in the recent
+    # list, so at 99 the two lists together still hold 100.
+    for n in $(seq 101 $((98 + total))); do put_pr "$n" "See $INIT."; done
+    put_pr 500 "unrelated"
+    run sync 7
+    check "$total: exit 0" rc_is 0
+    check "$total: run continues" out_is $'pr-checklist: updated #7\npr-checklist: updated #8'
+    if [ "$total" -eq 100 ]; then
+      check "100: warning" err_has "$warning"
+    else
+      check "99: no warning" [ -z "$ERR" ]
+    fi
+  done
+  finish "test_search_limit_of_100_is_reported"
+}
+
+# --- gaps in earlier behavior -----------------------------------------------------
+
+test_title_code_spans_and_closing_forms_are_exact() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  record "$INIT" "$(jq -nc '[
+      {id: "Slice 1", title: "keep `@octo-example` pinned"},
+      {id: "Slice 2", title: "a ` stray before @octo-example"},
+      {id: "Slice 3", title: "Closes: #5"},
+      {id: "Slice 4", title: "resolves o/r#7"}]')" '["Slice 1"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "code span kept" has_line 7 '- [ ] Slice 1: keep `@octo-example` pinned · **this PR**'
+  check "stray backtick escaped" has_line 7 '- [ ] Slice 2: a \` stray before `@octo-example`'
+  check "keyword with colon" has_line 7 '- [ ] Slice 3: `Closes`: `#5`'
+  check "other repository" has_line 7 '- [ ] Slice 4: `resolves` `o/r#7`'
+  finish "test_title_code_spans_and_closing_forms_are_exact"
+}
+
+test_fork_pr_synced_with_file_gives_sibling_no_link_or_tick() {
+  begin
+  local state at
+  for state in OPEN MERGED; do
+    new_case
+    at=""
+    [ "$state" != MERGED ] || at="$MERGED_AT"
+    put_pr 7 $'## Summary\n\nx\n' "$state" main their-branch true stranger "$at"
+    put_pr 8 "$(member_body 8 '["Slice 3"]')"
+    record "$INIT" "$SLICES" '["Slice 2"]'
+    run sync 7 "$REC"
+    check "$state: exit 0" rc_is 0
+    check "$state: fork written" record_jq 7 '[.covers[].id] == ["Slice 2"]'
+    check "$state: sibling written" out_has "pr-checklist: updated #8"
+    check "$state: no tick or link" has_line 8 "- [ ] Slice 2: Export endpoint"
+    check "$state: no #7 on #8" body_lacks 8 "#7"
+    check "$state: count" has_line 8 "**Slice 3/4 · csv-export** (0 of 4 done)"
+  done
+  finish "test_fork_pr_synced_with_file_gives_sibling_no_link_or_tick"
+}
+
+test_reused_numbered_id_of_merged_sibling_is_not_ticked() {
+  begin
+  local kind old new first second
+  for kind in Slice Task; do
+    new_case
+    put_pr 7 $'## Summary\n\nx\n'
+    # Built apart: bash 3.2 brace-expands escaped JSON nested inside "$(...)".
+    old="$(jq -nc --arg k "$kind" \
+      '[{id: "\($k) 1", title: "CSV writer"}, {id: "\($k) 2", title: "Foo"}]')"
+    new="$(jq -c '.[1].title = "Bar"' <<<"$old")"
+    first="$(jq -nc --arg k "$kind" '["\($k) 1"]')"
+    second="$(jq -nc --arg k "$kind" '["\($k) 2"]')"
+    merged_pr 8 "$(member_body 8 "$second" "$old")" "$MERGED_AT"
+    record "$INIT" "$new" "$first"
+    run sync 7 "$REC"
+    check "$kind: exit 0" rc_is 0
+    check "$kind: Bar unticked and unlinked" has_line 7 "- [ ] $kind 2: Bar"
+    check "$kind: Foo appended, ticked" has_line 7 "- [x] Foo · #8"
+  done
+  finish "test_reused_numbered_id_of_merged_sibling_is_not_ticked"
+}
+
+test_real_section_below_nested_and_list_fences_is_the_one_read() {
+  begin
+  new_case
+  local quoted listed head tail
+  quoted=$'````markdown\n```\n'"$START"$'\n'"$STALE_RECORD"$'\n## Tasks\n'"$END"$'\n```\n````\n\n'
+  listed=$'- ```sh\n  run it\n  ```\n\n'
+  head=$'## Summary\n\n'"$quoted$listed"
+  tail=$'\n\n## Testing\n\nran it\n'
+  put_pr 7 "$head$STALE_SECTION$tail"
+  record "$INIT" "$SLICES" '["Slice 2"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "updated" out_has "pr-checklist: updated #7"
+  check "bytes before" body_jq 7 '.body | startswith($want)' --arg want "$head$START"$'\n'
+  check "bytes after" body_jq 7 '.body | endswith($want)' --arg want $'\n'"$END$tail"
+  check "quoted and real start only" line_times 7 "$START" 2
+  check "quoted and real end only" line_times 7 "$END" 2
+  check "real section replaced" body_lacks 7 "STALE VISIBLE LINE"
+  clear_calls
+  run sync 7
+  check "real record is read" out_has "pr-checklist: unchanged #7"
+  finish "test_real_section_below_nested_and_list_fences_is_the_one_read"
+}
+
+test_parent_branch_merged_before_and_after_child_ticks_it() {
+  begin
+  new_case
+  put_pr 7 "$(member_body 7 '["Slice 2"]')"
+  merged_pr 8 "$(member_body 8 '["Slice 3"]')" "$LATER_AT" shared
+  put_pr 3 "no checklist" MERGED main shared false me "$MERGED_AT"
+  put_pr 4 "no checklist" MERGED main shared false me "$LAST_AT"
+  run sync 7
+  check "exit 0" rc_is 0
+  check "ticked" has_line 7 "- [x] Slice 3: Download button · #8"
+  check "count" has_line 7 "**Slice 2/4 · csv-export** (1 of 4 done)"
+  finish "test_parent_branch_merged_before_and_after_child_ticks_it"
+}
+
+test_all_crlf_body_rerun_is_unchanged() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n\n## Testing\n\nran it\n'
+  record "$INIT" "$SLICES" '["Slice 2"]'
+  run sync 7 "$REC"
+  check "first run exit 0" rc_is 0
+  edit_body 7 'gsub("\n"; "\r\n")'
+  keep 7
+  clear_calls
+  run sync 7
+  check "exit 0" rc_is 0
+  check "unchanged" out_has "pr-checklist: unchanged #7"
+  check "no edit call" untouched 7
+  finish "test_all_crlf_body_rerun_is_unchanged"
+}
+
+test_empty_task_list_without_coverage_exits_2() {
+  begin
+  new_case
+  put_pr 7 "$(member_body 7 '["Slice 2"]')"
+  keep 7
+  record_without_coverage "$INIT" '[]'
+  run sync 7 "$REC"
+  check "exit 2 (got $RC)" rc_is 2
+  check "no edit" untouched 7
+  finish "test_empty_task_list_without_coverage_exits_2"
+}
+
+test_damaged_sibling_records_are_left_beside_a_healthy_one() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  put_pr 8 "$(member_body 8 '["Slice 3"]')"
+  cut_record 8
+  put_pr 9 "$(member_body 9 '["Slice 4"]')"
+  damage 9 'del(.partial)'
+  put_pr 10 "$(member_body 10 '["Slice 1"]')"
+  keep 8 9
+  record "$INIT" "$SLICES" '["Slice 2"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "cut record left alone" untouched 8
+  check "record without partial left alone" untouched 9
+  check "healthy sibling updated" out_has "pr-checklist: updated #10"
+  check "healthy sibling linked" has_line 7 "- [ ] Slice 1: CSV writer · #10 in review"
+  check "no #8 on #7" body_lacks 7 "#8"
+  check "no #9 on #7" body_lacks 7 "#9"
+  finish "test_damaged_sibling_records_are_left_beside_a_healthy_one"
+}
+
+test_sibling_partial_entry_missing_from_list_is_appended() {
+  begin
+  new_case
+  put_pr 7 $'## Summary\n\nx\n'
+  put_pr 8 "$(member_body 8 '[]' '[{"id":"Slice 5","title":"Audit log"}]' "$OLD_AT" '["Slice 5"]')"
+  record "$INIT" "$SLICES" '["Slice 2"]'
+  run sync 7 "$REC"
+  check "exit 0" rc_is 0
+  check "appended and linked" has_line 7 "- [ ] Slice 5: Audit log · #8 in review"
+  check "stored with the list" record_jq 7 \
+    '.tasks[4] == {id: "Slice 5", title: "Audit log", done: false}'
+  check "#8 stays partial" record_jq 8 \
+    '.covers == [] and .partial == [{id: "Slice 5", title: "Audit log"}]'
+  finish "test_sibling_partial_entry_missing_from_list_is_appended"
+}
+
+# crlf_only <n>: no line ending in the body is a bare \n or a stray \r.
+crlf_only() { body_jq "$1" '.body | gsub("\r\n"; "") | test("[\r\n]") | not'; }
+CRLF_SECTION_RE='\A(\r\n)*<!-- castor-tasks:start -->\r\n[\s\S]*\r\n<!-- castor-tasks:end -->'
+reruns_unchanged() { # <label>
+  keep 7
+  clear_calls
+  run sync 7 "$REC"
+  check "$1: second run unchanged" out_has "pr-checklist: unchanged #7"
+  check "$1: second run no edit" untouched 7
+}
+
+test_first_section_in_crlf_body_keeps_crlf() {
+  begin
+  local head=$'## Summary\r\n\r\nx\r\n\r\n' tail=$'## Problem\r\n\r\nIt broke.\r\n' orig
+  new_case
+  put_pr 7 "$head$tail"
+  record "$INIT" "$SLICES" '["Slice 2"]'
+  run sync 7 "$REC"
+  check "summary: exit 0" rc_is 0
+  check "summary: between the headings" body_jq 7 '.body
+    | startswith($head) and endswith($tail)
+      and (.[($head | length):(length - ($tail | length))] | test($re + "(\r\n)+\\z"))' \
+    --arg head "$head" --arg tail "$tail" --arg re "$CRLF_SECTION_RE"
+  check "summary: CRLF throughout" crlf_only 7
+  check "summary: one section" one_section 7
+  reruns_unchanged summary
+
+  for orig in $'Plain text.\r\n\r\n## Problem\r\n\r\nIt broke.\r\n' \
+    $'## Problem\r\n\r\nNo final newline.'; do
+    new_case
+    put_pr 7 "$orig"
+    record "$INIT" "$SLICES" '["Slice 2"]'
+    run sync 7 "$REC"
+    check "no summary: exit 0" rc_is 0
+    check "no summary: appended" body_jq 7 '.body | startswith($orig)
+      and (.[($orig | length):] | test($re + "(\r\n)*\\z"))' \
+      --arg orig "$orig" --arg re "$CRLF_SECTION_RE"
+    check "no summary: CRLF throughout" crlf_only 7
+    check "no summary: one section" one_section 7
+    reruns_unchanged "no summary"
+  done
+  finish "test_first_section_in_crlf_body_keeps_crlf"
+}
 
 echo "pr-checklist"
 
@@ -2259,6 +3109,49 @@ test_record_without_coverage_and_no_record_exits_2
 test_untrusted_fork_record_without_coverage_exits_2
 test_commented_heading_is_not_a_boundary
 test_code_span_or_unclosed_comment_hides_no_heading
+test_record_file_with_unsafe_initiative_exits_2
+test_stored_record_with_unsafe_initiative_is_unreadable
+test_repo_relative_initiative_is_accepted
+test_record_line_writes_initiative_unescaped
+test_search_finds_sibling_of_path_with_at_and_hash
+test_damaged_stored_record_is_unreadable
+test_record_line_with_trailing_blanks_is_read
+test_damaged_sibling_list_does_not_spread
+test_sync_without_file_on_unreadable_record_warns
+test_sync_with_file_rewrites_unreadable_record
+test_coverage_less_file_on_damaged_record_exits_2
+test_unreadable_sibling_naming_the_path_is_warned_and_skipped
+test_unreadable_body_elsewhere_fork_or_closed_is_silent
+test_sibling_record_turned_unreadable_during_run_is_skipped
+test_sibling_markers_broken_during_run_keep_their_message
+test_synced_pr_block_removed_during_run_is_restored
+test_synced_pr_moved_to_another_initiative_during_run_is_skipped
+test_task_both_covered_and_partial_is_only_partial
+test_two_stored_entries_on_one_task_are_listed_once
+test_file_entries_landing_on_one_task_are_reduced
+test_title_only_match_needs_a_title_unique_in_its_own_record
+test_title_only_match_applies_when_own_record_lacks_the_title
+test_record_file_saved_entries_restore_a_lost_block
+test_record_file_saved_entries_follow_the_match_order
+test_record_file_bad_coverage_items_exit_2
+test_shared_saved_entry_is_not_matched_by_title_alone
+test_shared_saved_entry_matches_by_id_and_title_then_id_then_appends
+test_shared_value_other_than_true_counts_as_not_set
+test_stored_record_with_empty_coverage_field_is_unreadable
+test_sibling_with_empty_coverage_field_is_warned_and_skipped
+test_gh_and_url_closing_references_are_neutralised
+test_references_that_close_nothing_are_left_as_written
+test_search_limit_of_100_is_reported
+test_title_code_spans_and_closing_forms_are_exact
+test_fork_pr_synced_with_file_gives_sibling_no_link_or_tick
+test_reused_numbered_id_of_merged_sibling_is_not_ticked
+test_real_section_below_nested_and_list_fences_is_the_one_read
+test_parent_branch_merged_before_and_after_child_ticks_it
+test_all_crlf_body_rerun_is_unchanged
+test_empty_task_list_without_coverage_exits_2
+test_damaged_sibling_records_are_left_beside_a_healthy_one
+test_sibling_partial_entry_missing_from_list_is_appended
+test_first_section_in_crlf_body_keeps_crlf
 
 echo
 echo "Passed: $PASSES  Failed: $FAILURES"

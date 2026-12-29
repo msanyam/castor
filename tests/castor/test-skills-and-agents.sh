@@ -334,10 +334,19 @@ else
   fail "skills/share-pr/SKILL.md points to shared/task-checklist.md, and shared/pr-checklist is executable"
 fi
 
-# The checklist procedure keeps its background-agent rules: add and refresh push
-# nothing, and a subagent returns its report. Why: PR #8 runs share-pr in a
-# background agent, and no script test reads this prose, so dropping either rule
-# would go unnoticed.
+# A body rewrite in share-pr keeps the block between the two markers. Why:
+# without that rule a routine PR update deletes the task record.
+for marker in 'castor-tasks:start' 'castor-tasks:end'; do
+  if [ -f "$SHARE_PR" ] && grep -qF "$marker" "$SHARE_PR"; then
+    pass "skills/share-pr/SKILL.md names $marker"
+  else
+    fail "skills/share-pr/SKILL.md names $marker"
+  fi
+done
+
+# The checklist procedure keeps two rules: add and refresh push nothing, and a
+# subagent run shows the main thread only the result it returns. Why: no script
+# test reads this prose, so dropping either rule would go unnoticed.
 TASK_CHECKLIST="$REPO_ROOT/shared/task-checklist.md"
 for phrase in 'pushes nothing' 'result it returns'; do
   if [ -f "$TASK_CHECKLIST" ] && grep -qF "$phrase" "$TASK_CHECKLIST"; then
