@@ -31,7 +31,10 @@ SLEEPER=""
 trap '[ -z "$SLEEPER" ] || kill -- "$SLEEPER" 2> /dev/null;chmod -R u+rwX "$TEST_ROOT" 2> /dev/null; rm -rf "$TEST_ROOT"' EXIT
 
 # Nothing from the user's git setup (hooks, signing, default branch) may leak in.
-unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OPTIONAL_LOCKS
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OPTIONAL_LOCKS GH_REPO
+# Some fixtures give origin a github.com URL that insteadOf turns into a local
+# path. Why: if that rewrite ever failed, git must not reach the real host.
+export GIT_ALLOW_PROTOCOL=file
 mkdir -p "$TEST_ROOT/home" "$TEST_ROOT/bin"
 export HOME="$TEST_ROOT/home"
 export XDG_CONFIG_HOME="$TEST_ROOT/home/.config"
@@ -194,6 +197,34 @@ words() {
   fi
 }
 
+# run_check <printed-check>: runs it from outside the repo, but only once it reads
+# as one of the three read-only git calls with no shell syntax in it. Sets
+# CHECK_OUT and CHECK_ERR; returns its exit code, or 99 when it was not run.
+run_check() {
+  local got verb rc
+  CHECK_OUT="" CHECK_ERR=""
+  got="$(shwords "$1")" || return 99
+  [ "$(printf '%s\n' "$got" | sed -n '1,2p')" = "$(printf 'git\n-C')" ] || return 99
+  verb="$(printf '%s\n' "$got" | sed -n '4,5p' | tr '\n' ' ')"
+  case "$verb" in
+    "rev-parse HEAD " | "rev-parse --verify " | "worktree list " | "--no-optional-locks status ") ;;
+    *) return 99 ;;
+  esac
+  CHECK_OUT="$(cd "$TEST_ROOT" && sh -c "$1" 2> "$TEST_ROOT/check.err")"
+  rc=$?
+  CHECK_ERR="$(cat "$TEST_ROOT/check.err")"
+  return "$rc"
+}
+
+# has_warning <label> <whole warning>
+has_warning() {
+  if printf '%s' "$OUT" | jq -e --arg w "$2" 'any(.warnings[]; . == $w)' > /dev/null 2>&1; then
+    pass "$1"
+  else
+    fail "$1 (want: '$2', warnings: $(top '.warnings | tojson'), rc=${RC:-}, stderr: ${ERR:-})"
+  fi
+}
+
 # --- fixtures -----------------------------------------------------------------
 
 # new_repo <dir-name> [initial-branch]: one commit holding "file". Sets REPO.
@@ -239,14 +270,44 @@ add_origin() {
   git -C "$1" push -q origin --all
 }
 
-# failing_git <bin-dir> <subcommand>: a git that exits 128 for that subcommand
-# and passes everything else through.
+# failing_git <bin-dir> <subcommand>: a git that exits 128 for that subcommand,
+# with two lines on stderr, and passes everything else through.
 failing_git() {
   mkdir "$1"
-  printf '#!/bin/sh\ncase " $* " in *" %s "*) echo "stub failure" >&2; exit 128 ;; esac\nexec "%s" "$@"\n' \
+  printf '#!/bin/sh\ncase " $* " in *" %s "*) printf "stub failure\\nstub second line\\n" >&2; exit 128 ;; esac\nexec "%s" "$@"\n' \
     "$2" "$REAL_GIT" > "$1/git"
   chmod +x "$1/git"
 }
+
+# path_without <new-dir> <tool>: a PATH directory holding every tool on PATH but
+# that one. Links only; the first of a name wins, as on PATH.
+path_without() {
+  local d IFS=:
+  mkdir "$1"
+  for d in $PATH; do
+    [ ! -d "$d" ] || ln -s "$d"/* "$1"/ 2> /dev/null
+  done
+  rm -f "$1/$2"
+}
+
+# iso_at <epoch>: as a chat time is written, in UTC.
+iso_at() { jq -nr --argjson e "$1" '$e | todate'; }
+iso_ago() { iso_at $(($(date +%s) - $1)); }
+
+# capture_scan <repo> [args...]: a scan that also keeps, in $FACTS, the facts it
+# handed to stale-verdict.jq.
+FACTS="$TEST_ROOT/facts.json"
+mkdir "$TEST_ROOT/jqbin"
+printf '#!/bin/sh\ncase "$*" in *stale-verdict.jq*) tee "%s" | "%s" "$@" ;; *) exec "%s" "$@" ;; esac\n' \
+  "$FACTS" "$(command -v jq)" "$(command -v jq)" > "$TEST_ROOT/jqbin/jq"
+chmod +x "$TEST_ROOT/jqbin/jq"
+capture_scan() {
+  rm -f "$FACTS"
+  PATH="$TEST_ROOT/jqbin:$PATH" scan "$@"
+}
+
+# fact <worktree-path> <jq-filter>: the filter applied to that worktree's facts.
+fact() { jq -r --arg p "$1" ".worktrees[] | select(.path == \$p) | $2" "$FACTS" 2> /dev/null; }
 
 # exclude <repo> <pattern>...: ignored in the repo and in all its worktrees.
 exclude() {
@@ -480,23 +541,17 @@ test_scan_dirty_and_untracked_are_kept() {
 
   scan "$REPO"
 
-  eq "$t: tracked edit, worktree kept" "$(wv "$edited")" keep
-  has "$t: tracked edit, reason" "$(wr "$edited")" dirty
-  eq "$t: tracked edit, no command" "$(wq "$edited" .command)" null
-  eq "$t: tracked edit, branch kept" "$(v edited)" keep
-  has "$t: tracked edit, branch reason" "$(r edited)" worktree-kept
-  eq "$t: tracked edit, branch has no command" "$(bq edited .command)" null
-  eq "$t: staged file, worktree kept" "$(wv "$staged")" keep
-  has "$t: staged file, reason" "$(wr "$staged")" dirty
-  eq "$t: untracked file, worktree kept" "$(wv "$untracked")" keep
-  has "$t: untracked file, reason" "$(wr "$untracked")" dirty
+  kept "$t: tracked edit" wq "$edited" dirty
+  kept "$t: tracked edit, branch" bq edited worktree-kept
+  kept "$t: staged file" wq "$staged" dirty
+  kept "$t: untracked file" wq "$untracked" dirty
   eq "$t: untracked file, branch kept" "$(v untracked)" keep
 }
 
 # "ignore = all" hides the submodule from a plain status, and removing the
 # worktree would take the file with it.
 test_scan_ignored_submodule_work_is_kept() {
-  local t=test_scan_ignored_submodule_work_is_kept sub wt check got want out rc
+  local t=test_scan_ignored_submodule_work_is_kept sub wt check rc
   new_repo submodule-source
   sub="$REPO"
   new_repo submodule
@@ -515,31 +570,22 @@ test_scan_ignored_submodule_work_is_kept() {
   esac
 
   echo "only copy" > "$wt/sub/notes"
-  eq "$t: fixture, a plain status hides the file" \
-    "$(git -C "$wt" status --porcelain --untracked-files=all; echo "rc=$?")" "rc=0"
+  reads_clean "$t" "$wt"
 
   scan "$REPO"
 
   eq "$t: exit 0" "$RC" 0
-  eq "$t: worktree kept" "$(wv "$wt")" keep
-  has "$t: reason" "$(wr "$wt")" dirty
-  eq "$t: no command" "$(wq "$wt" .command)" null
+  kept "$t" wq "$wt" dirty
   eq "$t: branch kept" "$(v done)" keep
 
-  # Run only once it reads as a git status with no shell syntax in it.
   check="$(wq "$wt" .status_check)"
-  want="$(printf '%s\n' git -C "$wt" --no-optional-locks status)"
-  if got="$(shwords "$check")" && [ "$(printf '%s\n' "$got" | head -n 5)" = "$want" ]; then
-    out="$(sh -c "$check" 2> /dev/null)"
-    rc=$?
-    eq "$t: printed status_check exits 0" "$rc" 0
-    case "$out" in
-      *" sub"*) pass "$t: printed status_check prints the change" ;;
-      *) fail "$t: printed status_check prints the change (got: '$out', command: $check)" ;;
-    esac
-  else
-    fail "$t: printed status_check is a git status of the worktree (command: $check)"
-  fi
+  run_check "$check"
+  rc=$?
+  eq "$t: printed status_check exits 0" "$rc" 0
+  case "$CHECK_OUT" in
+    *" sub"*) pass "$t: printed status_check prints the change" ;;
+    *) fail "$t: printed status_check prints the change (got: '$CHECK_OUT', command: $check)" ;;
+  esac
 }
 
 # Both directions: another index can hide a staged change or invent one.
@@ -578,9 +624,7 @@ test_scan_locked_worktree_is_kept() {
 
   scan "$REPO"
 
-  eq "$t: worktree kept" "$(wv "$wt")" keep
-  has "$t: reason" "$(wr "$wt")" locked
-  eq "$t: no command" "$(wq "$wt" .command)" null
+  kept "$t" wq "$wt" locked
   eq "$t: branch kept" "$(v done)" keep
 }
 
@@ -650,9 +694,7 @@ test_scan_unreadable_status_is_kept() {
   scan "$REPO"
 
   eq "$t: exit 0" "$RC" 0
-  eq "$t: worktree kept" "$(wv "$wt")" keep
-  has "$t: reason" "$(wr "$wt")" check-failed
-  eq "$t: no command" "$(wq "$wt" .command)" null
+  kept "$t" wq "$wt" check-failed
   eq "$t: branch kept" "$(v done)" keep
 }
 
@@ -671,16 +713,15 @@ test_scan_unopenable_directory_is_kept() {
     echo "  [SKIP] $t: a mode 000 directory is still readable (running as root?)"
     return
   fi
-  eq "$t: fixture, status reads as clean" \
-    "$(git -C "$wt" status --porcelain --untracked-files=all 2> /dev/null; echo "rc=$?")" "rc=0"
+  reads_clean "$t" "$wt" 2> /dev/null
 
   scan "$REPO"
   chmod 755 "$wt/sealed"
 
   eq "$t: exit 0" "$RC" 0
-  eq "$t: worktree kept" "$(wv "$wt")" keep
-  has "$t: reason" "$(wr "$wt")" check-failed
-  eq "$t: no command" "$(wq "$wt" .command)" null
+  kept "$t" wq "$wt" check-failed
+  # The ignored-file listing fails here too, so only this note pins the status read.
+  noted "$t" "$wt" "check failed: status"
   eq "$t: branch kept" "$(v done)" keep
   eq "$t: branch has no command" "$(bq done .command)" null
 }
@@ -690,21 +731,17 @@ test_scan_unopenable_directory_is_kept() {
 test_scan_nested_worktree_without_git_file_is_kept() {
   local t=test_scan_nested_worktree_without_git_file_is_kept wt
   new_repo nogitfile
-  mkdir -p "$REPO/.git/info"
-  echo 'nested/' >> "$REPO/.git/info/exclude"
+  exclude "$REPO" nested/
   wt="$REPO/nested/wt"
   merged_worktree "$REPO" done "$wt"
   mv "$wt/.git" "$TEST_ROOT/nogitfile-dotgit"
   eq "$t: fixture, git answers for the enclosing repo" "$(git -C "$wt" rev-parse --show-toplevel)" "$REPO"
-  eq "$t: fixture, status reads as clean" \
-    "$(git -C "$wt" status --porcelain --untracked-files=all; echo "rc=$?")" "rc=0"
+  reads_clean "$t" "$wt"
 
   scan "$REPO"
 
   eq "$t: exit 0" "$RC" 0
-  eq "$t: worktree kept" "$(wv "$wt")" keep
-  has "$t: reason" "$(wr "$wt")" check-failed
-  eq "$t: no command" "$(wq "$wt" .command)" null
+  kept "$t" wq "$wt" check-failed
   eq "$t: branch kept" "$(v done)" keep
   eq "$t: branch has no command" "$(bq done .command)" null
 }
@@ -729,16 +766,10 @@ test_scan_failed_rev_list_count_is_kept() {
 
   eq "$t: exit 0" "$RC" 0
   for n in done loose; do
-    eq "$t: branch $n kept" "$(v "$n")" keep
-    has "$t: branch $n reason" "$(r "$n")" check-failed
-    eq "$t: branch $n has no command" "$(bq "$n" .command)" null
+    kept "$t: branch $n" bq "$n" check-failed
   done
-  eq "$t: worktree kept" "$(wv "$wt")" keep
-  has "$t: worktree reason" "$(wr "$wt")" check-failed
-  eq "$t: worktree has no command" "$(wq "$wt" .command)" null
-  eq "$t: detached worktree kept" "$(wv "$det")" keep
-  has "$t: detached worktree reason" "$(wr "$det")" check-failed
-  eq "$t: detached worktree has no command" "$(wq "$det" .command)" null
+  kept "$t: worktree" wq "$wt" check-failed
+  kept "$t: detached worktree" wq "$det" check-failed
 }
 
 # A broken .git file fails earlier, so only a stub reaches a failing status.
@@ -752,9 +783,7 @@ test_scan_failed_status_is_kept() {
   PATH="$dir:$PATH" scan "$REPO"
 
   eq "$t: exit 0" "$RC" 0
-  eq "$t: worktree kept" "$(wv "$wt")" keep
-  has "$t: reason" "$(wr "$wt")" check-failed
-  eq "$t: no command" "$(wq "$wt" .command)" null
+  kept "$t" wq "$wt" check-failed
   eq "$t: branch kept" "$(v done)" keep
   eq "$t: branch has no command" "$(bq done .command)" null
 }
@@ -767,8 +796,7 @@ test_scan_caller_in_nested_repo_keeps_worktree() {
   wt="$TEST_ROOT/nestcaller-wt"
   sibling="$wt-2"
   inner="$wt/scratch/inner"
-  mkdir -p "$REPO/.git/info"
-  echo 'scratch/' >> "$REPO/.git/info/exclude"
+  exclude "$REPO" scratch/
   merged_worktree "$REPO" done "$wt"
   merged_worktree "$REPO" sibling "$sibling"
 
@@ -778,15 +806,12 @@ test_scan_caller_in_nested_repo_keeps_worktree() {
 
   mkdir -p "$inner"
   git init -q "$inner"
-  eq "$t: fixture, the worktree is still clean" \
-    "$(git -C "$wt" status --porcelain --untracked-files=all; echo "rc=$?")" "rc=0"
+  reads_clean "$t" "$wt"
 
   run "$inner" --repo "$REPO"
 
   eq "$t: exit 0" "$RC" 0
-  eq "$t: worktree kept" "$(wv "$wt")" keep
-  has "$t: reason" "$(wr "$wt")" current-worktree
-  eq "$t: no command" "$(wq "$wt" .command)" null
+  kept "$t" wq "$wt" current-worktree
   eq "$t: branch kept" "$(v done)" keep
   eq "$t: branch has no command" "$(bq done .command)" null
 }
@@ -801,9 +826,7 @@ test_scan_detached_caller_runs() {
   run "$wt"
 
   eq "$t: linked worktree, exit 0" "$RC" 0
-  eq "$t: linked worktree, caller kept" "$(wv "$wt")" keep
-  has "$t: linked worktree, reason" "$(wr "$wt")" current-worktree
-  eq "$t: linked worktree, no command" "$(wq "$wt" .command)" null
+  kept "$t: linked worktree, caller" wq "$wt" current-worktree
 
   git -C "$REPO" switch -q --detach
   run "$REPO"
@@ -1320,6 +1343,7 @@ test_scan_missing_worktree_is_orphan() {
   eq "$t: exit 0" "$RC" 0
   eq "$t: verdict" "$(oq "$wt" .verdict)" candidate
   eq "$t: reasons" "$(oq "$wt" '.reasons | join(",")')" directory-missing
+  noted "$t" "$wt" "directory missing: it may have been moved or be on a disk that is not mounted" oq
   eq "$t: id" "$(oq "$wt" .id)" "$id"
   eq "$t: sha" "$(oq "$wt" .sha)" "$sha"
   eq "$t: no status_check" "$(oq "$wt" .status_check)" null
@@ -1328,6 +1352,19 @@ test_scan_missing_worktree_is_orphan() {
   eq "$t: not also listed as a worktree" "$(wq "$wt" .id)" ""
   eq "$t: branch is a candidate" "$(v done)" candidate
   eq "$t: branch requires the orphan first" "$(bq done .requires)" "$id"
+
+  # A chat that ran in the gone directory still counts for its branch.
+  local path
+  ln -s "$TEST_ROOT" "$TEST_ROOT/orphan-link"
+  scan "$REPO" --days 1
+  eq "$t: control, no chat time, the branch is idle" "$(r done)" merged,idle
+  for path in "$wt" "$wt/sub" "$TEST_ROOT/orphan-link/${wt##*/}"; do
+    scan "$REPO" --days 1 --last-active "$(iso_ago 3600)" "$path"
+
+    eq "$t: chat in $path, exit 0" "$RC" 0
+    eq "$t: chat in $path, the branch is not idle" "$(r done)" merged
+    eq "$t: chat in $path, the entry is still a candidate" "$(oq "$wt" .verdict)" candidate
+  done
 }
 
 test_scan_orphan_with_staged_change_is_kept() {
@@ -1343,6 +1380,7 @@ test_scan_orphan_with_staged_change_is_kept() {
 
   eq "$t: exit 0" "$RC" 0
   kept "$t: orphan" oq "$wt" dirty
+  noted "$t: orphan" "$wt" "directory missing: it may have been moved or be on a disk that is not mounted" oq
   kept "$t: branch" bq done worktree-kept
 }
 
@@ -1358,6 +1396,7 @@ test_scan_locked_missing_worktree_is_kept() {
 
   eq "$t: exit 0" "$RC" 0
   kept "$t: orphan" oq "$wt" locked
+  noted "$t: orphan" "$wt" "directory missing: it may have been moved or be on a disk that is not mounted" oq
   kept "$t: branch" bq done worktree-kept
 }
 
@@ -1587,6 +1626,7 @@ cat > "$TEST_ROOT/ghbin/gh" << 'EOF'
 #!/bin/sh
 case "$*" in
   "pr list --state open --limit 1000 --json headRefName") answer=open ;;
+  # A call with GH_REPO set answers from its own files: <answer>-pinned.
   "pr list --state closed --limit 1000 --json number,headRefName,headRefOid,state") answer=closed ;;
   "api repos/{owner}/{repo}/branches?protected=true&per_page=100") answer=protected ;;
   *)
@@ -1595,8 +1635,14 @@ case "$*" in
     exit 97
     ;;
 esac
-echo "$answer $(pwd -P)" >> "$GH_DIR/calls.log"
-cat "$GH_DIR/$answer.json"
+echo "$answer $(pwd -P)${GH_REPO:+ GH_REPO=$GH_REPO}" >> "$GH_DIR/calls.log"
+file="$answer${GH_REPO:+-pinned}"
+# <file>.fail: the call fails, with that file on stderr.
+if [ -f "$GH_DIR/$file.fail" ]; then
+  cat "$GH_DIR/$file.fail" >&2
+  exit 1
+fi
+cat "$GH_DIR/$file.json"
 EOF
 chmod +x "$TEST_ROOT/ghbin/gh"
 
@@ -1605,7 +1651,19 @@ gh_fixtures() {
   local f
   export GH_DIR="$TEST_ROOT/$1-gh"
   mkdir "$GH_DIR"
-  for f in open closed protected; do echo '[]' > "$GH_DIR/$f.json"; done
+  for f in open closed protected open-pinned closed-pinned protected-pinned; do
+    echo '[]' > "$GH_DIR/$f.json"
+  done
+}
+
+# github_origin <repo> <url>...: a local bare origin that git config names by the
+# first URL; insteadOf turns each of them back into the local path.
+github_origin() {
+  local repo="$1" url
+  add_origin "$repo"
+  git -C "$repo" config remote.origin.url "$2"
+  shift
+  for url in "$@"; do git -C "$repo" config --add "url.$repo-origin.git.insteadOf" "$url"; done
 }
 
 # gh_scan <repo> [args...]: a scan that sees the working gh.
@@ -2066,22 +2124,26 @@ test_scan_idle_pushed_branch() {
   eq "$t: --days 99999, reasons" "$(r pushed)" no-evidence
 }
 
-test_scan_active_flag_suppresses_idle() {
-  local t=test_scan_active_flag_suppresses_idle n
-  local base="$TEST_ROOT/active"
-  new_repo activeflag
-  for n in linked below other; do own_branch "$REPO" "$n"; done
+test_scan_last_active_recent_suppresses_idle() {
+  local t=test_scan_last_active_recent_suppresses_idle n recent
+  local base="$TEST_ROOT/chat"
+  new_repo chatrecent
+  for n in linked below other below-2; do own_branch "$REPO" "$n"; done
   add_origin "$REPO"
-  for n in linked below other; do git -C "$REPO" worktree add -q "$base-$n" "$n"; done
+  for n in linked below other below-2; do git -C "$REPO" worktree add -q "$base-$n" "$n"; done
+  git -C "$REPO" worktree add -q --detach "$base-detached" main
   mkdir "$base-below/sub"
   ln -s "$base-linked" "$base-symlink"
+  # 23 hours: inside one day by an hour.
+  recent="$(iso_ago 82800)"
 
   scan "$REPO" --days 1
-  for n in linked below; do
-    eq "$t: control, $n is idle without the flag" "$(wr "$base-$n")" idle
+  for n in linked below detached; do
+    has "$t: control, $n is idle without a chat time" "$(wr "$base-$n")" idle
   done
 
-  scan "$REPO" --days 1 --active "$base-symlink" --active "$base-below/sub"
+  scan "$REPO" --days 1 --last-active "$recent" "$base-symlink" \
+    --last-active "${recent%Z}.123Z" "$base-below/sub" --last-active "$recent" "$base-detached"
 
   eq "$t: exit 0" "$RC" 0
   for n in linked below; do
@@ -2089,7 +2151,135 @@ test_scan_active_flag_suppresses_idle() {
     eq "$t: $n, no evidence" "$(wr "$base-$n")" no-evidence
     eq "$t: $n, branch kept" "$(v "$n")" keep
   done
+  eq "$t: detached worktree is not idle" "$(wq "$base-detached" '.reasons | index("idle")')" null
   eq "$t: a worktree not named is still idle" "$(wv "$base-other")" candidate
+  eq "$t: a sibling with the same prefix is still idle" "$(wv "$base-below-2")" candidate
+}
+
+test_scan_last_active_old_time_leaves_idle() {
+  local t=test_scan_last_active_old_time_leaves_idle when wt="$TEST_ROOT/chatold-wt"
+  new_repo chatold
+  own_branch "$REPO" quiet
+  add_origin "$REPO"
+  git -C "$REPO" worktree add -q "$wt" quiet
+
+  # 25 hours: past one day by an hour.
+  for when in "$(iso_ago 90000)" 2000-01-01T00:00:00Z; do
+    scan "$REPO" --days 1 --last-active "$when" "$wt"
+
+    eq "$t: $when, exit 0" "$RC" 0
+    eq "$t: $when, worktree is idle" "$(wr "$wt")" idle
+    eq "$t: $when, branch is idle" "$(r quiet)" idle
+  done
+}
+
+test_scan_last_active_repeated_newest_counts() {
+  local t=test_scan_last_active_repeated_newest_counts recent old wt="$TEST_ROOT/chattwice-wt"
+  new_repo chattwice
+  own_branch "$REPO" quiet
+  add_origin "$REPO"
+  git -C "$REPO" worktree add -q "$wt" quiet
+  mkdir "$wt/sub"
+  recent="$(iso_ago 3600)"
+  old=2000-01-01T00:00:00Z
+
+  scan "$REPO" --days 1 --last-active "$recent" "$wt" --last-active "$old" "$wt/sub"
+  eq "$t: recent first, worktree" "$(wr "$wt")" no-evidence
+  eq "$t: recent first, branch" "$(v quiet)" keep
+
+  scan "$REPO" --days 1 --last-active "$old" "$wt/sub" --last-active "$recent" "$wt"
+  eq "$t: recent last, worktree" "$(wr "$wt")" no-evidence
+  eq "$t: recent last, branch" "$(v quiet)" keep
+}
+
+test_scan_last_active_keeps_other_evidence() {
+  local t=test_scan_last_active_keeps_other_evidence wt="$TEST_ROOT/chatmerged-wt"
+  new_repo chatmerged
+  merged_worktree "$REPO" done "$wt"
+
+  scan "$REPO" --days 1 --last-active "$(iso_ago 60)" "$wt"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: verdict" "$(wv "$wt")" candidate
+  eq "$t: merged, and not idle" "$(wr "$wt")" merged
+  eq "$t: branch" "$(r done)" merged
+}
+
+test_scan_last_active_bad_value_exits_2() {
+  local t=test_scan_last_active_bad_value_exits_2 bad
+  local good=2026-01-01T10:00:00Z
+  new_repo chatbad
+
+  scan "$REPO" --last-active 2026-01-01T10:00:00.123456789Z "$REPO"
+  eq "$t: control, a fraction is accepted" "$RC" 0
+
+  for bad in "" yesterday 1767225600 2026-01-01 2026-01-01T10:00:00 2026-01-01T10:00:00+00:00 \
+    "2026-01-01 10:00:00Z" 2026-01-01T10:00Z 2026-01-01T10:00:00.Z 2026-01-01T10:00:00z \
+    "2026-01-01T10:00:00Z later" x2026-01-01T10:00:00Z; do
+    scan "$REPO" --last-active "$bad" "$REPO"
+    check_error "$t: time '$bad'" 2
+  done
+  scan "$REPO" --last-active
+  check_error "$t: no time and no path" 2
+  scan "$REPO" --last-active "$good"
+  check_error "$t: no path" 2
+  scan "$REPO" --last-active "$good" ""
+  check_error "$t: empty path" 2
+  scan "$REPO" --last-active "$REPO" "$good"
+  check_error "$t: path before time" 2
+}
+
+test_scan_active_flag_exits_2() {
+  local t=test_scan_active_flag_exits_2
+  new_repo oldactive
+
+  scan "$REPO" --active "$REPO"
+
+  check_error "$t" 2
+}
+
+# A conversion that reads the time as local is off by the zone's offset, and one
+# that mishandles DST by the DST step. The dates fall on both sides of the year.
+test_scan_last_active_epoch_ignores_timezone() {
+  local t=test_scan_last_active_epoch_ignores_timezone zone n
+  local base="$TEST_ROOT/chattz"
+  new_repo chattz
+  for n in january july march unnamed; do git -C "$REPO" worktree add -q -b "$n" "$base-$n" main; done
+
+  for zone in UTC America/New_York Europe/London Pacific/Auckland Australia/Lord_Howe Asia/Kolkata; do
+    TZ="$zone" capture_scan "$REPO" \
+      --last-active 2026-01-01T00:00:00Z "$base-january" \
+      --last-active 2026-07-01T12:00:00Z "$base-july" \
+      --last-active 2026-03-08T07:30:00Z "$base-march"
+
+    eq "$t: $zone, exit 0" "$RC" 0
+    eq "$t: $zone, January" "$(fact "$base-january" '.chat_at | floor')" 1767225600
+    eq "$t: $zone, July" "$(fact "$base-july" '.chat_at | floor')" 1782907200
+    eq "$t: $zone, a US DST change day" "$(fact "$base-march" '.chat_at | floor')" 1772955000
+    eq "$t: $zone, no chat time is 0" "$(fact "$base-unnamed" .chat_at)" 0
+    eq "$t: $zone, active is replaced" "$(fact "$base-unnamed" 'has("active")')" false
+  done
+}
+
+# Exactly `days` old is idle and one second newer is not. The clock moves during a
+# scan, so the captured facts are judged again with a chosen chat_at.
+test_scan_verdict_chat_at_boundary() {
+  local t=test_scan_verdict_chat_at_boundary offset want branch wt="$TEST_ROOT/chatedge-wt"
+  new_repo chatedge
+  own_branch "$REPO" quiet
+  add_origin "$REPO"
+  git -C "$REPO" worktree add -q "$wt" quiet
+  capture_scan "$REPO" --days 1
+  eq "$t: control, idle" "$(wr "$wt")" idle
+
+  for offset in 0 1; do
+    if [ "$offset" = 0 ]; then want=idle branch=idle; else want=no-evidence branch=worktree-kept; fi
+    OUT="$(jq --arg p "$wt" --argjson o "$offset" \
+      '(.now - .days * 86400 + $o) as $at | (.worktrees[] | select(.path == $p)).chat_at = $at' "$FACTS" \
+      | jq -f "$(dirname "$SCAN")/stale-verdict.jq")"
+    eq "$t: cutoff+$offset, worktree" "$(wr "$wt")" "$want"
+    eq "$t: cutoff+$offset, branch" "$(r quiet)" "$branch"
+  done
 }
 
 # The exported commit date is 2 days old and lands in the reflog, so the new
@@ -2336,25 +2526,6 @@ test_scan_moved_tip_changes_id() {
   eq "$t: branch id after" "$(bq done .id)" "branch:done@$(short12 "$new")"
   eq "$t: worktree id after" "$(wq "$wt" .id)" "worktree:$wt@$(short12 "$new")"
   holds "$t: neither old id is listed" "all(.items[]; .id != \"$branch_id\" and .id != \"$wt_id\")"
-}
-
-# run_check <printed-check>: runs it from outside the repo, but only once it reads
-# as one of the three read-only git calls with no shell syntax in it. Sets
-# CHECK_OUT and CHECK_ERR; returns its exit code, or 99 when it was not run.
-run_check() {
-  local got verb rc
-  CHECK_OUT="" CHECK_ERR=""
-  got="$(shwords "$1")" || return 99
-  [ "$(printf '%s\n' "$got" | sed -n '1,2p')" = "$(printf 'git\n-C')" ] || return 99
-  verb="$(printf '%s\n' "$got" | sed -n '4,5p' | tr '\n' ' ')"
-  case "$verb" in
-    "rev-parse HEAD " | "rev-parse --verify " | "worktree list " | "--no-optional-locks status ") ;;
-    *) return 99 ;;
-  esac
-  CHECK_OUT="$(cd "$TEST_ROOT" && sh -c "$1" 2> "$TEST_ROOT/check.err")"
-  rc=$?
-  CHECK_ERR="$(cat "$TEST_ROOT/check.err")"
-  return "$rc"
 }
 
 test_scan_tip_and_status_checks_run() {
@@ -2641,6 +2812,799 @@ test_scan_unreadable_local_base_exits_1() {
   check_error "$t" 1
 }
 
+# --- facts and report text ----------------------------------------------------
+
+test_scan_status_check_text_is_unchanged() {
+  local t=test_scan_status_check_text_is_unchanged wt quoted flags
+  new_repo statustext
+  wt="$TEST_ROOT/statustext-wt"
+  quoted="$TEST_ROOT/statustext wt's"
+  merged_worktree "$REPO" done "$wt"
+  merged_worktree "$REPO" quoted "$quoted"
+  flags="--no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=none"
+
+  capture_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: plain path, byte for byte" "$(wq "$wt" .status_check)" "git -C '$wt' $flags"
+  eq "$t: quoted path, byte for byte" "$(wq "$quoted" .status_check)" \
+    "git -C '$TEST_ROOT/statustext wt'\\''s' $flags"
+  eq "$t: the facts carry status_args" "$(jq -r 'has("status_args")' "$FACTS")" true
+}
+
+test_scan_facts_counts_start_as_zero_and_false() {
+  local t=test_scan_facts_counts_start_as_zero_and_false wt="$TEST_ROOT/factzero-wt"
+  new_repo factzero
+  merged_worktree "$REPO" done "$wt"
+
+  capture_scan "$REPO"
+
+  eq "$t: a worktree with a branch" \
+    "$(fact "$wt" '[.unsaved, .on_comparison, .first_parent] | tojson')" '[0,false,false]'
+}
+
+# Over 1 MB of stash list: more than one command line can carry on macOS or Linux.
+test_scan_many_long_stashes_still_reports() {
+  local t=test_scan_many_long_stashes_still_reports long i sha
+  new_repo manystash
+  merged_branch "$REPO" done
+  merged_branch "$REPO" held
+  long="$(printf '%060000d' 0)"
+  echo change >> "$REPO/file"
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    sha="$(git -C "$REPO" stash create "s$i")"
+    git -C "$REPO" stash store -m "On held: $i $long" "$sha"
+  done
+  echo base > "$REPO/file"
+  eq "$t: fixture, the list is over 1 MB" \
+    "$([ "$(git -C "$REPO" stash list --format='%P%x1f%gs' | wc -c)" -gt 1048576 ] && echo long)" long
+
+  scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  kept "$t: the stashed branch" bq held stash
+  eq "$t: another is a candidate" "$(v done)" candidate
+}
+
+# --- directories that may be on an unmounted disk -----------------------------
+
+# repoint_worktree <repo> <admin-name> <path>: the worktree entry now names a path,
+# which is never created: only the fixture's admin file changes.
+repoint_worktree() { printf '%s/.git\n' "$3" > "$1/.git/worktrees/$2/gitdir"; }
+
+test_scan_missing_worktree_under_mount_root_is_check_failed() {
+  local t=test_scan_missing_worktree_under_mount_root_is_check_failed root wt n=0 sub
+  local roots="/Volumes /mnt /media /run/media"
+  # Any folder already in /media or /run/media stands for <x>.
+  for sub in /media/* /run/media/*; do
+    [ ! -d "$sub" ] || roots="$roots $sub"
+  done
+  new_repo mountroot
+
+  for root in $roots; do
+    n=$((n + 1))
+    if ! { [ -d "$root" ] && [ -r "$root" ] && [ -x "$root" ]; }; then
+      echo "  [SKIP] $t: no readable $root on this machine"
+      continue
+    fi
+    merged_worktree "$REPO" "done-$n" "$TEST_ROOT/mount-$n"
+    wt="$root/stale-scan-test-absent.$$/wt-$n"
+    repoint_worktree "$REPO" "mount-$n" "$wt"
+
+    scan "$REPO"
+
+    eq "$t: $root, exit 0" "$RC" 0
+    kept "$t: $root" wq "$wt" check-failed
+    noted "$t: $root" "$wt" "check failed: directory"
+    eq "$t: $root, not an orphan" "$(oq "$wt" .id)" ""
+    eq "$t: $root, branch kept" "$(v "done-$n")" keep
+    eq "$t: $root, branch has no command" "$(bq "done-$n" .command)" null
+  done
+}
+
+test_scan_missing_worktree_under_lookalike_root_is_orphan() {
+  local t=test_scan_missing_worktree_under_lookalike_root_is_orphan wt
+  new_repo lookalike
+  mkdir "$TEST_ROOT/Volumes" "$TEST_ROOT/media"
+  merged_worktree "$REPO" done "$TEST_ROOT/Volumes/wt"
+  merged_worktree "$REPO" other "$TEST_ROOT/media/wt-other"
+  mv "$TEST_ROOT/Volumes/wt" "$TEST_ROOT/lookalike-moved"
+  mv "$TEST_ROOT/media/wt-other" "$TEST_ROOT/lookalike-moved-other"
+
+  scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  for wt in "$TEST_ROOT/Volumes/wt" "$TEST_ROOT/media/wt-other"; do
+    eq "$t: ${wt##*/}, orphan candidate" "$(oq "$wt" .verdict)" candidate
+  done
+}
+
+# --- what gh and lsof could not answer ----------------------------------------
+
+# all_branches_kept <label> <check>: every branch item, and every worktree with a
+# branch, is kept for that failed check.
+all_branches_kept() {
+  holds "$1: every branch is kept" \
+    "[.items[] | select(.kind == \"branch\")] | length > 0 and all(.[]; .verdict == \"keep\"
+      and .command == null and (.reasons | index(\"check-failed\") != null)
+      and (.notes | index(\"check failed: $2\") != null))"
+}
+
+test_scan_github_origin_failed_listing_keeps_branches() {
+  local t=test_scan_github_origin_failed_listing_keeps_branches url wt det listing check what
+  local urls="https://github.com/acme/widget https://github.com/acme/widget.git
+    git@github.com:acme/widget git@github.com:acme/widget.git
+    ssh://git@github.com/acme/widget ssh://git@github.com/acme/widget.git"
+  new_repo ghfail
+  wt="$TEST_ROOT/ghfail-wt"
+  det="$TEST_ROOT/ghfail-det"
+  merged_worktree "$REPO" done "$wt"
+  merged_branch "$REPO" loose
+  git -C "$REPO" worktree add -q --detach "$det" loose
+  # shellcheck disable=SC2086
+  github_origin "$REPO" $urls
+  gh_fixtures ghfail
+
+  for url in $urls; do
+    git -C "$REPO" config remote.origin.url "$url"
+    eq "$t: fixture, git config names $url" "$(git -C "$REPO" config remote.origin.url)" "$url"
+    for listing in open protected; do
+      if [ "$listing" = open ]; then
+        check="open-prs" what="open PRs"
+      else
+        check="protected-branches" what="protected branches"
+      fi
+      gh_scan "$REPO"
+      eq "$t: $url, control, candidate" "$(v loose)" candidate
+      echo "gh: boom" > "$GH_DIR/$listing.fail"
+
+      gh_scan "$REPO"
+      rm "$GH_DIR/$listing.fail"
+
+      eq "$t: $url $listing, exit 0" "$RC" 0
+      all_branches_kept "$t: $url $listing" "$check"
+      kept "$t: $url $listing, worktree with a branch" wq "$wt" check-failed
+      noted "$t: $url $listing" "$wt" "check failed: $check"
+      eq "$t: $url $listing, detached worktree is judged as before" "$(wv "$det")" candidate
+      has_warning "$t: $url $listing, warning" "gh: cannot list $what; they were not checked: gh: boom"
+    done
+  done
+}
+
+# The URL is put together here. Why: written out, a user before the host reads as
+# an email address to the repo's leak check.
+test_scan_github_origin_with_user_failed_listing_keeps_branches() {
+  local t=test_scan_github_origin_with_user_failed_listing_keeps_branches user=someone
+  new_repo ghuser
+  merged_branch "$REPO" done
+  github_origin "$REPO" "https://${user}@github.com/acme/widget.git"
+  gh_fixtures ghuser
+  gh_scan "$REPO"
+  eq "$t: control, candidate" "$(v done)" candidate
+  echo "gh: boom" > "$GH_DIR/open.fail"
+
+  gh_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  all_branches_kept "$t" open-prs
+}
+
+test_scan_github_origin_failed_closed_listing_only_warns() {
+  local t=test_scan_github_origin_failed_closed_listing_only_warns
+  new_repo ghclosedfail
+  merged_branch "$REPO" done
+  github_origin "$REPO" https://github.com/acme/widget.git
+  gh_fixtures ghclosedfail
+  printf 'gh: closed boom\nsecond line\n' > "$GH_DIR/closed.fail"
+
+  gh_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: still a candidate" "$(v done)" candidate
+  has_warning "$t: warning has the first stderr line" \
+    "gh: cannot list closed PRs; they were not checked: gh: closed boom"
+}
+
+test_scan_non_github_origin_failed_listing_only_warns() {
+  local t=test_scan_non_github_origin_failed_listing_only_warns url n=0
+  for url in https://gitlab.example/acme/widget.git git@github.example.com:acme/widget.git \
+    https://github.com.example/acme/widget.git https://notgithub.com/acme/widget; do
+    n=$((n + 1))
+    new_repo "nongithub-$n"
+    merged_branch "$REPO" done
+    github_origin "$REPO" "$url"
+
+    # The default gh stub fails every call.
+    scan "$REPO"
+
+    eq "$t: $url, exit 0" "$RC" 0
+    eq "$t: $url, still a candidate" "$(v done)" candidate
+    has_warning "$t: $url, no stderr, no suffix" "gh: cannot list open PRs; they were not checked"
+  done
+}
+
+test_scan_github_origin_without_gh_only_warns() {
+  local t=test_scan_github_origin_without_gh_only_warns farm="$TEST_ROOT/nogh-bin"
+  new_repo nogh
+  merged_branch "$REPO" done
+  github_origin "$REPO" https://github.com/acme/widget.git
+  path_without "$farm" gh
+  eq "$t: fixture, gh is not installed" "$(PATH="$farm" command -v gh)" ""
+
+  PATH="$farm" scan "$REPO"
+  rm -rf "$farm"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: still a candidate" "$(v done)" candidate
+  warned "$t" gh
+}
+
+test_scan_silent_lsof_keeps_linked_worktrees() {
+  local t=test_scan_silent_lsof_keeps_linked_worktrees wt det gone dir="$TEST_ROOT/silentlsof-bin"
+  new_repo silentlsof
+  wt="$TEST_ROOT/silentlsof-wt"
+  det="$TEST_ROOT/silentlsof-det"
+  gone="$TEST_ROOT/silentlsof-gone"
+  merged_worktree "$REPO" done "$wt"
+  merged_worktree "$REPO" gone "$gone"
+  merged_branch "$REPO" loose
+  git -C "$REPO" worktree add -q --detach "$det" loose
+  mv "$gone" "$gone-moved"
+  mkdir "$dir"
+  printf '#!/bin/sh\nexit 1\n' > "$dir/lsof"
+  chmod +x "$dir/lsof"
+
+  PATH="$dir:$PATH" scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  warned "$t" lsof
+  kept "$t: with a branch" wq "$wt" check-failed
+  noted "$t: with a branch" "$wt" "check failed: processes"
+  kept "$t: detached" wq "$det" check-failed
+  noted "$t: detached" "$det" "check failed: processes"
+  eq "$t: its branch is kept" "$(v done)" keep
+  eq "$t: a missing worktree is not affected" "$(oq "$gone" .verdict)" candidate
+  eq "$t: a branch with no worktree is not affected" "$(v loose)" candidate
+  eq "$t: the main checkout is not a linked worktree" \
+    "$(wq "$REPO" '.notes | index("check failed: processes")')" null
+}
+
+test_scan_missing_lsof_only_warns() {
+  local t=test_scan_missing_lsof_only_warns farm="$TEST_ROOT/nolsof-bin" wt="$TEST_ROOT/nolsof-wt"
+  new_repo nolsof
+  merged_worktree "$REPO" done "$wt"
+  path_without "$farm" lsof
+  eq "$t: fixture, lsof is not installed" "$(PATH="$farm" command -v lsof)" ""
+
+  PATH="$farm" scan "$REPO"
+  rm -rf "$farm"
+
+  eq "$t: exit 0" "$RC" 0
+  warned "$t" lsof
+  eq "$t: still a candidate" "$(wv "$wt")" candidate
+  eq "$t: reasons" "$(wr "$wt")" merged
+}
+
+# --- forks: gh answers for upstream -------------------------------------------
+
+test_scan_fork_listings_are_unioned_with_origin() {
+  local t=test_scan_fork_listings_are_unioned_with_origin url how n i=0
+  # A trailing slash must not end up in GH_REPO.
+  for url in https://github.com/acme/widget https://github.com/acme/widget.git \
+    https://github.com/acme/widget/ https://github.com/acme/widget.git/ \
+    git@github.com:acme/widget git@github.com:acme/widget.git \
+    ssh://git@github.com/acme/widget ssh://git@github.com/acme/widget.git; do
+    for how in second-remote gh-resolved; do
+      i=$((i + 1))
+      new_repo "fork-$i"
+      for n in open-default open-origin prot-default prot-origin plain; do merged_branch "$REPO" "$n"; done
+      github_origin "$REPO" "$url"
+      if [ "$how" = second-remote ]; then
+        git -C "$REPO" remote add upstream "$TEST_ROOT/fork-$i-upstream.git"
+      else
+        git -C "$REPO" config remote.origin.gh-resolved base
+      fi
+      gh_fixtures "fork-$i"
+      echo '[{"headRefName":"open-default"}]' > "$GH_DIR/open.json"
+      echo '[{"headRefName":"open-origin"}]' > "$GH_DIR/open-pinned.json"
+      echo '[{"name":"prot-default"}]' > "$GH_DIR/protected.json"
+      echo '[{"name":"prot-origin"}]' > "$GH_DIR/protected-pinned.json"
+
+      gh_scan "$REPO"
+
+      eq "$t: $url $how, exit 0" "$RC" 0
+      eq "$t: $url $how, the calls" "$(LC_ALL=C sort "$GH_DIR/calls.log" 2> /dev/null)" \
+        "$(printf '%s\n' "closed $REPO" "open $REPO" "open $REPO GH_REPO=acme/widget" \
+          "protected $REPO" "protected $REPO GH_REPO=acme/widget")"
+      for n in default origin; do
+        kept "$t: $url $how, open PR ($n)" bq "open-$n" open-pr
+        kept "$t: $url $how, protected ($n)" bq "prot-$n" protected-branch
+      done
+      eq "$t: $url $how, another branch is a candidate" "$(v plain)" candidate
+    done
+  done
+}
+
+test_scan_single_remote_lists_once() {
+  local t=test_scan_single_remote_lists_once
+  new_repo oneremote
+  github_origin "$REPO" https://github.com/acme/widget.git
+  gh_fixtures oneremote
+
+  GH_REPO=evil/elsewhere gh_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: one listing each, GH_REPO unset" "$(LC_ALL=C sort "$GH_DIR/calls.log" 2> /dev/null)" \
+    "$(printf '%s\n' "closed $REPO" "open $REPO" "protected $REPO")"
+}
+
+test_scan_non_github_origin_with_two_remotes_lists_once() {
+  local t=test_scan_non_github_origin_with_two_remotes_lists_once
+  new_repo tworemotes
+  add_origin "$REPO"
+  git -C "$REPO" remote add upstream https://github.com/acme/widget.git
+  gh_fixtures tworemotes
+
+  gh_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: one listing each" "$(LC_ALL=C sort "$GH_DIR/calls.log" 2> /dev/null)" \
+    "$(printf '%s\n' "closed $REPO" "open $REPO" "protected $REPO")"
+}
+
+test_scan_fork_failed_origin_listing_keeps_branches() {
+  local t=test_scan_fork_failed_origin_listing_keeps_branches listing check
+  new_repo forkfail
+  merged_branch "$REPO" done
+  github_origin "$REPO" https://github.com/acme/widget.git
+  git -C "$REPO" remote add upstream "$TEST_ROOT/forkfail-upstream.git"
+  gh_fixtures forkfail
+  gh_scan "$REPO"
+  eq "$t: control, candidate" "$(v done)" candidate
+
+  for listing in open protected; do
+    if [ "$listing" = open ]; then check="open-prs"; else check="protected-branches"; fi
+    echo "gh: pinned boom" > "$GH_DIR/$listing-pinned.fail"
+
+    gh_scan "$REPO"
+    rm "$GH_DIR/$listing-pinned.fail"
+
+    eq "$t: $listing, exit 0" "$RC" 0
+    all_branches_kept "$t: $listing" "$check"
+  done
+}
+
+# --- stderr in warnings -------------------------------------------------------
+
+# A mktemp that logs what it makes. Why: macOS mktemp ignores TMPDIR without a
+# template, so an empty TMPDIR alone would not show a file left behind.
+mkdir "$TEST_ROOT/mktempbin"
+printf '#!/bin/sh\nf="$("%s" "$@")" || exit\necho "$f" >> "%s"\necho "$f"\n' \
+  "$(command -v mktemp)" "$TEST_ROOT/mktemp.made" > "$TEST_ROOT/mktempbin/mktemp"
+chmod +x "$TEST_ROOT/mktempbin/mktemp"
+
+# tmp_scan <repo> [args...]: a scan whose temp files can be looked for afterwards.
+tmp_scan() {
+  rm -rf "$TEST_ROOT/scan-tmp"
+  mkdir "$TEST_ROOT/scan-tmp"
+  : > "$TEST_ROOT/mktemp.made"
+  TMPDIR="$TEST_ROOT/scan-tmp" PATH="$TEST_ROOT/mktempbin:$PATH" scan "$@"
+}
+
+# no_temp_left <label>: after tmp_scan. xcrun_db is the macOS git shim's cache.
+no_temp_left() {
+  local f left
+  left="$(find "$TEST_ROOT/scan-tmp" -mindepth 1 ! -name 'xcrun_db*'
+    while IFS= read -r f; do [ ! -e "$f" ] || echo "$f"; done < "$TEST_ROOT/mktemp.made")"
+  eq "$1: no temp file left" "$left" ""
+}
+
+test_scan_failed_ls_remote_warns_with_stderr() {
+  local t=test_scan_failed_ls_remote_warns_with_stderr dir="$TEST_ROOT/nolsremote-bin"
+  new_repo nolsremote
+  add_origin "$REPO"
+  failing_git "$dir" ls-remote
+
+  PATH="$dir:$PATH" tmp_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  has_warning "$t: first stderr line only" \
+    "remote: cannot reach origin; no commit counts as pushed: stub failure"
+  no_temp_left "$t"
+}
+
+test_scan_failed_fetch_warns_with_stderr() {
+  local t=test_scan_failed_fetch_warns_with_stderr dir="$TEST_ROOT/nofetch-bin"
+  new_repo nofetch
+  add_origin "$REPO"
+  failing_git "$dir" fetch
+
+  PATH="$dir:$PATH" tmp_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  has_warning "$t: first stderr line only" \
+    "remote: fetch failed; remote-tracking refs may be out of date: stub failure"
+  no_temp_left "$t"
+}
+
+test_scan_failed_pr_head_fetch_warns_with_stderr() {
+  local t=test_scan_failed_pr_head_fetch_warns_with_stderr dir="$TEST_ROOT/noprhead-bin"
+  new_repo noprhead
+  add_origin "$REPO"
+  own_branch "$REPO" behind
+  gh_fixtures noprhead
+  echo "[$(pr_json 7 behind 1111111111111111111111111111111111111111 MERGED)]" > "$GH_DIR/closed.json"
+  failing_git "$dir" refs/pull/7/head
+
+  PATH="$dir:$TEST_ROOT/ghbin:$PATH" tmp_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  has_warning "$t: first stderr line only" \
+    "remote: cannot fetch PR heads; some branches may be kept: stub failure"
+  no_temp_left "$t"
+}
+
+test_scan_failed_gh_listing_warns_with_stderr() {
+  local t=test_scan_failed_gh_listing_warns_with_stderr f
+  new_repo ghstderr
+  gh_fixtures ghstderr
+  for f in open closed protected; do printf 'boom %s\nsecond line\n' "$f" > "$GH_DIR/$f.fail"; done
+
+  PATH="$TEST_ROOT/ghbin:$PATH" tmp_scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  has_warning "$t: open PRs" "gh: cannot list open PRs; they were not checked: boom open"
+  has_warning "$t: closed PRs" "gh: cannot list closed PRs; they were not checked: boom closed"
+  has_warning "$t: protected" "gh: cannot list protected branches; they were not checked: boom protected"
+  no_temp_left "$t"
+}
+
+# --- a base that origin could not refresh -------------------------------------
+
+test_scan_stale_origin_compares_with_local_base() {
+  local t=test_scan_stale_origin_compares_with_local_base cmd dir
+  new_repo staleorigin
+  manifest "$REPO" 'base_branch: main'
+  merged_branch "$REPO" on-origin-only
+  add_origin "$REPO"
+  git -C "$REPO" reset -q --hard HEAD~1
+  merged_branch "$REPO" on-local
+  scan "$REPO"
+  eq "$t: control, origin/main while it refreshes" "$(r on-origin-only)" merged
+
+  for cmd in ls-remote fetch; do
+    dir="$TEST_ROOT/staleorigin-$cmd-bin"
+    failing_git "$dir" "$cmd"
+
+    PATH="$dir:$PATH" scan "$REPO"
+
+    eq "$t: $cmd failed, exit 0" "$RC" 0
+    eq "$t: $cmd failed, base" "$(top .base)" main
+    eq "$t: $cmd failed, merged into local main" "$(r on-local)" merged
+    eq "$t: $cmd failed, merged only into stale origin/main is kept" "$(v on-origin-only)" keep
+    eq "$t: $cmd failed, and not called merged" "$(bq on-origin-only '.reasons | index("merged")')" null
+    has_warning "$t: $cmd failed, warning" \
+      "remote: compared with the local main, as origin's could not be refreshed"
+  done
+}
+
+test_scan_stale_origin_without_local_base_warns() {
+  local t=test_scan_stale_origin_without_local_base_warns cmd dir
+  new_repo nolocalbase
+  manifest "$REPO" 'base_branch: main'
+  merged_branch "$REPO" done
+  add_origin "$REPO"
+  git -C "$REPO" branch -m main work
+  eq "$t: fixture, no local main" "$(git -C "$REPO" for-each-ref refs/heads/main)" ""
+
+  for cmd in ls-remote fetch; do
+    dir="$TEST_ROOT/nolocalbase-$cmd-bin"
+    failing_git "$dir" "$cmd"
+
+    PATH="$dir:$PATH" scan "$REPO"
+
+    eq "$t: $cmd failed, exit 0" "$RC" 0
+    eq "$t: $cmd failed, compared with origin/main" "$(r done)" merged
+    has_warning "$t: $cmd failed, warning" \
+      "remote: origin/main is the last fetched copy and may be out of date"
+  done
+}
+
+test_scan_failed_live_heads_filter_warns() {
+  local t=test_scan_failed_live_heads_filter_warns dir="$TEST_ROOT/nobatch-bin"
+  new_repo nobatch
+  own_branch "$REPO" pushed
+  add_origin "$REPO"
+  failing_git "$dir" "cat-file --batch-check=%(objectname) %(objecttype)"
+  scan "$REPO" --days 1
+  eq "$t: control, pushed commits count" "$(r pushed)" idle
+
+  PATH="$dir:$PATH" scan "$REPO" --days 1
+
+  eq "$t: exit 0" "$RC" 0
+  has_warning "$t: warning" \
+    "remote: cannot read which heads of origin are held locally; pushed commits were not counted"
+  kept "$t: nothing is counted as pushed" bq pushed unsaved-commits
+}
+
+# --- gaps the review found ----------------------------------------------------
+
+test_scan_squash_not_matched_merge_default_driver() {
+  local t=test_scan_squash_not_matched_merge_default_driver
+  new_repo mergedefault
+  git -C "$REPO" branch topic
+  commit_file "$REPO" topic file theirs
+  commit_file "$REPO" main file ours
+  git -C "$REPO" config merge.default ours
+  git -C "$REPO" config merge.ours.driver true
+  add_origin "$REPO"
+  eq "$t: fixture, the merge drops the change and exits 0" \
+    "$(git -C "$REPO" merge-tree --write-tree main topic; echo "rc=$?")" \
+    "$(printf '%s\nrc=0' "$(sha_of "$REPO" 'main^{tree}')")"
+
+  scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: kept" "$(v topic)" keep
+  eq "$t: no evidence" "$(r topic)" no-evidence
+}
+
+# The branch turns every line ending to CRLF, which a renormalizing merge undoes.
+test_scan_squash_not_matched_merge_renormalize() {
+  local t=test_scan_squash_not_matched_merge_renormalize
+  new_repo renormalize
+  commit_file "$REPO" main file 'a\nb\nc\nd\ne'
+  git -C "$REPO" branch topic
+  commit_file "$REPO" topic file 'a\r\nb\r\nc\r\nd\r\ne\r'
+  commit_file "$REPO" main file 'a\nb\nc\nd\nlast'
+  add_origin "$REPO"
+  git -C "$REPO" config core.autocrlf true
+  git -C "$REPO" config merge.renormalize true
+  eq "$t: fixture, the merge drops the change and exits 0" \
+    "$(git -C "$REPO" merge-tree --write-tree main topic; echo "rc=$?")" \
+    "$(printf '%s\nrc=0' "$(sha_of "$REPO" 'main^{tree}')")"
+
+  scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: kept" "$(v topic)" keep
+  eq "$t: no evidence" "$(r topic)" no-evidence
+}
+
+test_scan_failed_second_count_is_kept() {
+  local t=test_scan_failed_second_count_is_kept dir="$TEST_ROOT/nostdin-bin"
+  new_repo nostdin
+  add_origin "$REPO"
+  own_branch "$REPO" unpushed
+  failing_git "$dir" "rev-list --count --stdin"
+  scan "$REPO" --days 1
+  kept "$t: control" bq unpushed unsaved-commits
+
+  PATH="$dir:$PATH" scan "$REPO" --days 1
+
+  eq "$t: exit 0" "$RC" 0
+  kept "$t" bq unpushed check-failed
+}
+
+# A fetch without an empty --refmap applies this refspec and rewinds the branch.
+test_scan_fetch_leaves_local_branches() {
+  local t=test_scan_fetch_leaves_local_branches before copy="$TEST_ROOT/mirrorspec-copy"
+  new_repo mirrorspec
+  own_branch "$REPO" ahead
+  add_origin "$REPO"
+  git -C "$REPO" switch -q ahead
+  commit_on "$REPO" "only local"
+  git -C "$REPO" switch -q --detach main
+  git -C "$REPO" config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+  before="$(sha_of "$REPO" ahead)"
+  cp -R "$REPO" "$copy"
+  git -C "$copy" fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+  eq "$t: fixture, a plain fetch moves the branch" \
+    "$([ "$(sha_of "$copy" ahead)" != "$before" ] && echo moved)" moved
+
+  scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: the branch has its commit" "$(sha_of "$REPO" ahead)" "$before"
+}
+
+test_scan_upstream_with_other_name_takes_its_prs() {
+  local t=test_scan_upstream_with_other_name_takes_its_prs
+  new_repo othername
+  own_branch "$REPO" local-name
+  add_origin "$REPO"
+  git -C "$REPO" push -q origin local-name:remote-name
+  git -C "$REPO" config branch.local-name.remote origin
+  git -C "$REPO" config branch.local-name.merge refs/heads/remote-name
+  gh_fixtures othername
+  gh_scan "$REPO"
+  eq "$t: control, no PR, no evidence" "$(r local-name)" no-evidence
+
+  echo '[{"headRefName":"remote-name"}]' > "$GH_DIR/open.json"
+  gh_scan "$REPO"
+  kept "$t: open PR under the upstream name" bq local-name open-pr
+
+  echo '[]' > "$GH_DIR/open.json"
+  echo "[$(pr_json 1 remote-name "$(sha_of "$REPO" local-name)" MERGED)]" > "$GH_DIR/closed.json"
+  gh_scan "$REPO"
+  eq "$t: merged PR under the upstream name, verdict" "$(v local-name)" candidate
+  eq "$t: merged PR under the upstream name, reasons" "$(r local-name)" pr-merged
+}
+
+# The main checkout's "copy" is the worktree's own file, so removing the worktree
+# loses it.
+test_scan_ignored_file_linked_into_worktree_is_kept() {
+  local t=test_scan_ignored_file_linked_into_worktree_is_kept dirlink filelink
+  new_repo linkedback
+  dirlink="$TEST_ROOT/linkedback-dir"
+  filelink="$TEST_ROOT/linkedback-file"
+  exclude "$REPO" data .env
+  merged_worktree "$REPO" dirlink "$dirlink"
+  merged_worktree "$REPO" filelink "$filelink"
+  put "$dirlink/data/notes"
+  put "$filelink/.env"
+  ln -s "$dirlink/data" "$REPO/data"
+  ln -s "$filelink/.env" "$REPO/.env"
+  reads_clean "$t" "$dirlink"
+  reads_clean "$t" "$filelink"
+
+  scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  kept "$t: symlinked directory" wq "$dirlink" ignored-files
+  noted "$t: symlinked directory" "$dirlink" data/notes
+  kept "$t: symlinked file" wq "$filelink" ignored-files
+  noted "$t: symlinked file" "$filelink" .env
+}
+
+test_scan_new_branch_on_old_commit_is_kept() {
+  local t=test_scan_new_branch_on_old_commit_is_kept
+  new_repo newbranch
+  git -C "$REPO" branch old
+  GIT_COMMITTER_DATE="@$(date +%s) +0000" git -C "$REPO" branch new
+  commit_on "$REPO" "main moves on"
+
+  scan "$REPO" --days 1
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: control, a branch made 2 days ago is idle" "$(r old)" idle
+  eq "$t: kept" "$(v new)" keep
+  eq "$t: no evidence" "$(r new)" no-evidence
+}
+
+test_scan_recent_head_reflog_keeps_branch() {
+  local t=test_scan_recent_head_reflog_keeps_branch now wt="$TEST_ROOT/headlog-wt"
+  new_repo headlog
+  own_branch "$REPO" quiet
+  add_origin "$REPO"
+  git -C "$REPO" worktree add -q "$wt" quiet
+  scan "$REPO" --days 1
+  eq "$t: control, idle before" "$(r quiet)" idle
+
+  # Writes only the worktree's HEAD reflog; the branch's own stays 2 days old.
+  now="@$(date +%s) +0000"
+  GIT_COMMITTER_DATE="$now" git -C "$wt" switch -q --detach
+  GIT_COMMITTER_DATE="$now" git -C "$wt" switch -q quiet
+
+  scan "$REPO" --days 1
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: worktree, no evidence" "$(wr "$wt")" no-evidence
+  # A branch of a kept worktree names that, not its own missing evidence.
+  eq "$t: branch kept" "$(r quiet)" worktree-kept
+}
+
+test_scan_operation_states_are_kept() {
+  local t=test_scan_operation_states_are_kept n state other base="$TEST_ROOT/ops"
+  new_repo ops
+  commit_file "$REPO" main file one
+  commit_file "$REPO" main file two
+  git -C "$REPO" branch side HEAD~2
+  commit_file "$REPO" side file side-one
+  commit_file "$REPO" side extra side-two
+  git -C "$REPO" switch -q main
+  for n in merge pick revert sequence; do git -C "$REPO" worktree add -q -b "op-$n" "$base-$n" main; done
+  git -C "$REPO" worktree add -q -b op-apply "$base-apply" side
+
+  git -C "$base-merge" merge -q side > /dev/null 2>&1
+  git -C "$base-pick" cherry-pick side~1 > /dev/null 2>&1
+  git -C "$base-revert" revert --no-edit HEAD~1 > /dev/null 2>&1
+  git -C "$base-sequence" cherry-pick side~1 side > /dev/null 2>&1
+  echo resolved > "$base-sequence/file"
+  git -C "$base-sequence" add file
+  git -C "$base-sequence" commit -q -m resolved
+  git -C "$base-apply" rebase -q --apply main > /dev/null 2>&1
+
+  for n in merge:MERGE_HEAD pick:CHERRY_PICK_HEAD revert:REVERT_HEAD sequence:sequencer apply:rebase-apply; do
+    state="${n#*:}"
+    n="${n%:*}"
+    eq "$t: fixture, $n leaves $state" \
+      "$([ -e "$(git -C "$base-$n" rev-parse --path-format=absolute --git-path "$state")" ] && echo yes)" yes
+  done
+  for other in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+    eq "$t: fixture, only the sequencer is left, not $other" \
+      "$([ -e "$(git -C "$base-sequence" rev-parse --path-format=absolute --git-path "$other")" ] || echo absent)" \
+      absent
+  done
+
+  scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  for n in merge pick revert sequence apply; do
+    kept "$t: $n" wq "$base-$n" operation-in-progress
+  done
+  kept "$t: branch being rebased" bq op-apply operation-in-progress
+}
+
+# The non-ASCII name is spelled in bytes, so this file stays ASCII.
+test_scan_escaped_non_ascii_cwd_keeps_worktree() {
+  local t=test_scan_escaped_non_ascii_cwd_keeps_worktree wt dir="$TEST_ROOT/utflsof-bin"
+  new_repo utfcwd
+  wt="$TEST_ROOT/utfcwd-caf$(printf '\303\251')"
+  merged_worktree "$REPO" done "$wt"
+  mkdir "$dir"
+  printf 'p1\nfcwd\nn%s\n' "$TEST_ROOT/utfcwd-caf\\xc3\\xa9" > "$dir/out"
+  printf '#!/bin/sh\nexec cat "%s"\n' "$dir/out" > "$dir/lsof"
+  chmod +x "$dir/lsof"
+  eq "$t: fixture, the stub prints the escape" "$(grep -c 'caf\\xc3\\xa9$' "$dir/out")" 1
+
+  PATH="$dir:$PATH" scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  kept "$t" wq "$wt" in-use
+}
+
+test_scan_upstream_not_on_origin_is_not_gone() {
+  local t=test_scan_upstream_not_on_origin_is_not_gone
+  new_repo otherupstream
+  own_branch "$REPO" on-local
+  own_branch "$REPO" on-second
+  add_origin "$REPO"
+  git -C "$REPO" branch parent main
+  git -C "$REPO" config branch.on-local.remote .
+  git -C "$REPO" config branch.on-local.merge refs/heads/parent
+  git -C "$REPO" remote add second "$TEST_ROOT/otherupstream-second.git"
+  git -C "$REPO" config branch.on-second.remote second
+  git -C "$REPO" config branch.on-second.merge refs/heads/elsewhere
+
+  scan "$REPO"
+
+  eq "$t: exit 0" "$RC" 0
+  eq "$t: local upstream" "$(r on-local)" no-evidence
+  noted "$t: local upstream" on-local "upstream parent is not a branch on origin; upstream-gone not checked" bq
+  eq "$t: second remote" "$(r on-second)" no-evidence
+  noted "$t: second remote" on-second "upstream elsewhere is not a branch on origin; upstream-gone not checked" bq
+}
+
+test_scan_failed_stash_list_exits_1() {
+  local t=test_scan_failed_stash_list_exits_1 dir="$TEST_ROOT/nostashlist-bin"
+  new_repo nostashlist
+  echo change >> "$REPO/file"
+  git -C "$REPO" stash push -q
+  scan "$REPO"
+  eq "$t: control, scans with a working git" "$RC" 0
+  failing_git "$dir" "stash list"
+
+  PATH="$dir:$PATH" scan "$REPO"
+
+  check_error "$t" 1
+}
+
+test_scan_missing_stash_reflog_exits_1() {
+  local t=test_scan_missing_stash_reflog_exits_1
+  new_repo nostashlog
+  echo change >> "$REPO/file"
+  git -C "$REPO" stash push -q
+  mv "$REPO/.git/logs/refs/stash" "$TEST_ROOT/nostashlog-moved"
+  eq "$t: fixture, the ref is there and the list is empty" \
+    "$(git -C "$REPO" rev-parse --verify --quiet refs/stash > /dev/null && git -C "$REPO" stash list; echo "rc=$?")" \
+    "rc=0"
+
+  scan "$REPO"
+
+  check_error "$t" 1
+}
+
 # --- run ----------------------------------------------------------------------
 
 echo "castor stale-scan"
@@ -2651,103 +3615,9 @@ else
   fail "stale-scan exists and is executable ($SCAN)"
 fi
 
-test_scan_merged_branch_is_candidate
-test_scan_fresh_branch_is_kept
-test_scan_unmerged_commits_are_kept
-test_scan_default_and_protected_are_kept
-test_scan_base_and_remote_head_are_protected
-test_scan_comparison_prefers_origin_base
-test_scan_local_master_is_the_last_fallback
-test_scan_main_checkout_branch_is_kept
-test_scan_current_worktree_is_kept
-test_scan_dirty_and_untracked_are_kept
-test_scan_ignored_submodule_work_is_kept
-test_scan_inherited_git_index_file_is_ignored
-test_scan_locked_worktree_is_kept
-test_scan_clean_merged_worktree_is_candidate
-test_scan_path_with_space_and_quote
-test_scan_unreadable_status_is_kept
-test_scan_unopenable_directory_is_kept
-test_scan_nested_worktree_without_git_file_is_kept
-test_scan_failed_rev_list_count_is_kept
-test_scan_failed_status_is_kept
-test_scan_caller_in_nested_repo_keeps_worktree
-test_scan_detached_caller_runs
-test_scan_other_repo_uses_its_base
-test_scan_repo_flag_works_outside_a_repo
-test_scan_inherited_git_env_is_ignored
-test_scan_report_follows_contract
-test_scan_days_is_reported
-test_scan_repeat_gives_same_items
-test_scan_changes_nothing
-test_scan_unpushed_commits_are_kept
-test_scan_detached_unmerged_is_kept
-test_scan_detached_merged_is_candidate
-test_scan_skip_worktree_edit_is_kept
-test_scan_unique_ignored_file_is_kept
-test_scan_harmless_ignored_is_candidate
-test_scan_ambiguous_ignored_is_kept
-test_scan_nested_repo_is_kept
-test_scan_rebase_in_progress_is_kept
-test_scan_stash_keeps_branch
-test_scan_process_cwd_keeps_worktree
-test_scan_in_use_flag_keeps_worktree
-test_scan_missing_worktree_is_orphan
-test_scan_orphan_with_staged_change_is_kept
-test_scan_locked_missing_worktree_is_kept
-test_scan_branch_of_kept_worktree_is_kept
-test_scan_missing_commit_object_keeps_only_that_branch
-test_scan_unreadable_refs_dir_never_yields_candidate
-test_scan_unreadable_worktree_parent_is_check_failed
-test_scan_worktree_with_submodule_data_is_kept
-test_scan_uninitialized_submodule_with_files_is_kept
-test_scan_commit_only_on_worktree_ref_is_kept
-test_scan_newline_in_process_cwd_keeps_worktree
-test_scan_bisect_in_progress_is_kept
-test_scan_missing_worktree_with_failed_check_is_kept
-test_scan_squash_without_gh
-test_scan_squash_not_matched
-test_scan_squash_not_matched_rename_above_diff_limit
-test_scan_squash_not_matched_directory_rename_merge_driver
-test_scan_squash_not_matched_mispaired_rename_merge_driver
-test_scan_squash_not_matched_deletion_of_renamed_file
-test_scan_squash_not_matched_gitattributes_missing_from_disk
-test_scan_pr_merged_and_pr_closed
-test_scan_tip_behind_pr_head
-test_scan_reused_name_is_not_pr_merged
-test_scan_missing_reflog_uses_commit_date
-test_scan_default_from_remote_head
-test_scan_open_pr_is_kept
-test_scan_only_copy_after_remote_delete
-test_scan_upstream_gone_but_on_other_remote_branch
-test_scan_idle_pushed_branch
-test_scan_active_flag_suppresses_idle
-test_scan_new_worktree_is_kept
-test_scan_github_protected_branch_is_kept
-test_scan_unreachable_remote
-test_scan_no_remote
-test_scan_gh_unauthenticated
-test_scan_gh_truncated_listing
-test_scan_gh_runs_in_target_repo
-test_scan_does_not_prune
-test_scan_bad_days_exits_2
-test_scan_bad_flag_exits_2
-test_scan_conductor_path_has_no_command
-test_scan_conductor_flag_has_no_command
-test_scan_moved_tip_changes_id
-test_scan_tip_and_status_checks_run
-test_scan_old_git_exits_2
-test_scan_missing_jq_exits_2
-test_scan_not_a_repo_exits_1
-test_scan_no_base_exits_1
-test_scan_broken_manifest_exits_1
-test_scan_failed_worktree_list_exits_1
-test_scan_recovered_base_failure_stays_silent_on_exit_1
-test_scan_failed_origin_base_check_exits_1
-test_scan_failed_origin_head_read_exits_1
-test_scan_unreadable_origin_base_exits_1
-test_scan_unreadable_origin_base_with_origin_head_exits_1
-test_scan_unreadable_local_base_exits_1
+# Every test_scan_ function, by name. Why: a test left off a hand-kept list never
+# runs, and the suite still passes.
+for t in $(compgen -A function test_scan_); do "$t"; done
 
 echo
 echo "Passed: $PASSES  Failed: $FAILURES"

@@ -1,5 +1,7 @@
 # stale-verdict.jq: the facts JSON from stale-scan on stdin, the report on stdout.
-# An item is a candidate only with evidence and no blocker; every doubt keeps it.
+# An item is a candidate only with evidence and no blocker; every doubt keeps it,
+# except that a missing gh or lsof, a non-GitHub origin, a failed closed-PR
+# listing and a listing at its limit only warn. Why: gh and lsof are optional.
 # Command strings quote each value with @sh. Why: git allows $, ( and backticks
 # in branch names, and the caller runs the strings as they are.
 
@@ -21,14 +23,14 @@ def stashed($stashes):
 
 def merged: if .on_comparison and (.first_parent | not) then ["merged"] else [] end;
 
-# No commit or reflog entry for `days`, and no chat was active here.
-def idle($facts; $last_at; $active):
-  if ($active | not) and $facts.now - $last_at >= $facts.days * 86400 then ["idle"] else [] end;
+# No commit, reflog entry or chat activity for `days`: $times holds the latest of each.
+def idle($facts; $times):
+  if $facts.now - ($times | max) >= $facts.days * 86400 then ["idle"] else [] end;
 
 def check_blockers: if .check_failed != [] then ["check-failed"] else [] end;
 def check_notes: [.check_failed[] | "check failed: \(.)"];
-# unsaved is null for a worktree with a branch: its branch counts the commits.
-def unsaved_blockers: if (.unsaved // 0) > 0 then ["unsaved-commits"] else [] end;
+# unsaved is 0 for a worktree with a branch: its branch counts the commits.
+def unsaved_blockers: if .unsaved > 0 then ["unsaved-commits"] else [] end;
 
 # What a worktree's own files, state and processes block, apart from its branch.
 def worktree_blockers($now):
@@ -80,7 +82,7 @@ def removal($command): if .verdict == "candidate" then $command else null end;
           + (if $on_origin and $facts.remote_heads != null
                and (any($facts.remote_heads[]; . == $branch.upstream) | not)
              then ["upstream-gone"] else [] end)
-          + idle($facts; [.last_at, $checkouts[].last_at] | max; any($checkouts[]; .active))),
+          + idle($facts; [.last_at, ($checkouts[] | .last_at, .chat_at)])),
         # These three waive the commit count only, not a ref under refs/worktree.
         blockers: (check_blockers
           + (if .content_in_base or .pr_merged or .pr_closed then [] else unsaved_blockers end)
@@ -102,9 +104,11 @@ def removal($command): if .verdict == "candidate" then $command else null end;
 | [ $facts.worktrees[]
     | . as $worktree
     # A missing directory is an orphan: its branch blocks the branch, not this entry.
-    | (if .missing then {evidence: ["directory-missing"], blockers: [], notes: []}
+    | (if .missing
+       then {evidence: ["directory-missing"], blockers: [],
+             notes: ["directory missing: it may have been moved or be on a disk that is not mounted"]}
        elif .branch == null
-       then {evidence: (merged + idle($facts; .last_at; .active)), blockers: [], notes: []}
+       then {evidence: (merged + idle($facts; [.last_at, .chat_at])), blockers: [], notes: []}
        else $branches[.branch] // {evidence: [], blockers: [], notes: []}
        end) as $head
     | (if .missing then "orphan" else "worktree" end) as $kind
@@ -125,10 +129,10 @@ def removal($command): if .verdict == "candidate" then $command else null end;
         tip_check: (if $worktree.missing then @sh "git -C \($facts.repo) worktree list --porcelain"
                     else @sh "git -C \($worktree.path) rev-parse HEAD"
                     end),
-        # The same test as the status read in stale-scan's present_facts; change
-        # both. Why: this may be the last check before the work is removed.
+        # The same read as in stale-scan's present_facts, flags included. Why:
+        # this may be the last check before the work is removed.
         status_check: (if $worktree.missing then null
-                       else @sh "git -C \($worktree.path) --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=none"
+                       else (@sh "git -C \($worktree.path) --no-optional-locks status ") + $facts.status_args
                        end),
         restore: (if $worktree.branch == null then null
                   else @sh "git -C \($facts.repo) branch \($worktree.branch) \($worktree.sha)"

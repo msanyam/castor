@@ -40,7 +40,6 @@ Gather these before the scan, in both modes. Why: the script learns of chats and
 1. Load `mcp__conductor_app__ListRepositories`, `mcp__conductor_app__ListWorkspaces`, `mcp__conductor_app__ListSessions` and, in clean mode only, `mcp__conductor_app__ArchiveWorkspaces` with one ToolSearch `select:` call. Why: report mode must not be able to archive by mistake.
 2. Call `ListRepositories`, then `ListWorkspaces` with `filter.repositoryIds` set to every id it returned. Why: it defaults to the caller's repository, so `repo=` for another one would match nothing.
 3. When any workspace is listed, call `ListSessions` once (plus its pages) with `filter.workspaceIds` set to every listed id and `filter.states` to `running` and `waiting_for_user`. Why: a chat in any listed workspace must block it.
-4. When any workspace is listed, get the current time with `date -u '+%Y-%m-%dT%H:%M:%SZ %s'`. Never guess it; if the command fails, count every listed workspace as active. Why: a wrong "now" makes a busy workspace look idle.
 
 Sort `ListWorkspaces` and `ListSessions` by `createdAt`, and follow `nextCursor` on every listing. Why: by last activity, a busy workspace moves between pages and is missed, and a workspace or chat not read looks absent.
 
@@ -48,7 +47,7 @@ Pass these flags for every listed workspace path, and do not match paths against
 
 - `--conductor` for each. Why: without it a workspace in a moved folder gets that command.
 - `--in-use` for one with a running or waiting chat. Why: the script cannot see chats, and would offer a worktree one is working in.
-- `--active` for one whose `lastActivityAt` is within `days` (30 without `days=`) of now. Why: without it a workspace with a recent chat reads as idle.
+- `--last-active '<lastActivityAt>' '<path>'` for each, whatever its age; the script compares it with `days`. Why: a model doing date arithmetic per workspace can drop one, and a busy workspace then reads idle.
 
 A Conductor item is one the report marks `conductor: true`. Find its workspace id by path. Clean mode can archive it only when an id is found and every listing succeeded. Why: its chats cannot be checked otherwise; a missed match only hands the item back.
 
@@ -58,7 +57,7 @@ When Conductor cannot be read, warn (see Warnings) and:
 |---|---|
 | there are no Conductor tools at all | scan without these flags |
 | the tools are there, but `ListRepositories` or `ListWorkspaces` (any page) fails | pass the flags for workspaces already listed, hand every Conductor item back, and in clean mode skip every approved worktree and orphan |
-| only `ListSessions` (any page) fails | still pass `--conductor` and `--active` (`--in-use` cannot be known), and hand every Conductor item back |
+| only `ListSessions` (any page) fails | still pass `--conductor` and `--last-active` (`--in-use` cannot be known), and hand every Conductor item back |
 
 Why: an item whose chats cannot be checked is not removed, and after a failed repository or workspace listing any worktree may be an unlisted workspace in a moved folder.
 
@@ -67,10 +66,10 @@ Why: an item whose chats cannot be checked is not removed, and after a failed re
 Run this as one Bash call from the current directory, passing each flag only when you have its value (the script defaults `days` to 30):
 
 ```bash
-"${CLAUDE_PLUGIN_ROOT}/shared/stale-scan" --repo '<repo>' --days <n> --conductor '<path>' --in-use '<path>' --active '<path>'
+"${CLAUDE_PLUGIN_ROOT}/shared/stale-scan" --repo '<repo>' --days <n> --conductor '<path>' --in-use '<path>' --last-active '<lastActivityAt>' '<path>'
 ```
 
-- Keep the single quotes around each path and write each `'` inside it as `'\''`. Why: a path with a space or a quote would otherwise scan the wrong place or run as shell text.
+- Keep the single quotes around each path and time, and write each `'` inside it as `'\''`. Why: a path with a space or a quote would otherwise scan the wrong place or run as shell text.
 - Do not `cd` first. Why: the script keeps the worktree the caller is in, and a `cd` changes which one that is.
 - A non-zero exit: return `## Status: BLOCKED` with stderr verbatim, and do not classify anything yourself. Why: the script's checks are what protect work, and a verdict worked out by hand can skip one.
 - If the output was too long and saved to a file, Read all of it. Why: a cut-off report hides items.

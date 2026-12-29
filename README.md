@@ -75,7 +75,7 @@ Ask the session to run the `castor:stale-cleaner` agent on a repo. It takes two 
 
 Copy the ids from the report. Each carries the commit you saw, so a branch or worktree that has moved since is skipped. To delete a branch that is checked out in a worktree, list the worktree's id too. One run covers one repo; `days` defaults to 30.
 
-A Conductor workspace is archived through Conductor's tools, not removed with git. Where the agent recognises a workspace but cannot check its chats, it lists it for you to archive yourself. If Conductor's tools are there but listing its repositories or workspaces fails, a clean run removes no worktree at all, so their branches are skipped too. With no Conductor tools, only a workspace under `/conductor/workspaces/` is recognised: one in a moved Conductor folder looks like a plain worktree and gets a git removal command.
+A Conductor workspace is archived through Conductor's tools, not removed with git. Where the agent recognises a workspace but cannot check its chats, it lists it for you to archive yourself. If Conductor's tools are there but listing its repositories or workspaces fails, a clean run removes no worktree at all, so their branches are skipped too.
 
 It needs git 2.38 or later and `jq`. `gh` and `lsof` are optional, and the report warns about what it could not check without them.
 
@@ -98,9 +98,9 @@ For `upstream-gone` and `idle`, every commit must also be in the base or on a br
 
 A branch is kept when it is the base branch or has a protected name (`main`, `develop`, `release/*` and the like, or protected on GitHub), is checked out in the current, main or a kept worktree, has a stash or an open PR, or is being rebased or bisected.
 
-A worktree takes its branch's evidence and blockers. It is also kept when it is locked, under a day old, in use (a process inside it, or a running or waiting Conductor chat), in the middle of a merge or similar operation, or holds anything that would be lost with it: uncommitted or untracked files, hidden edits, a nested repository or submodule data, refs of its own, or ignored files found nowhere else. Any check that fails keeps the item.
+A worktree takes its branch's evidence and blockers. It is also kept when it is locked, under a day old, in use (a process inside it, or a running or waiting Conductor chat), in the middle of a merge or similar operation, or holds anything that would be lost with it: uncommitted or untracked files, hidden edits, a nested repository or submodule data, refs of its own, or ignored files found nowhere else. A check that fails keeps the item, but these only warn: a missing `gh` or `lsof`, an `origin` that is not on github.com, a failed closed-PR listing and a `gh` listing that reached its limit.
 
-A detached worktree is judged on its HEAD: its evidence is `merged` or `idle`, and every commit must be in the base or on a branch `origin` has. A worktree entry whose directory is gone (`orphan`) is a candidate unless it is locked, holds staged changes or an operation in progress, has a detached HEAD saved nowhere else, or a check on it fails.
+A detached worktree is judged on its HEAD: its evidence is `merged` or `idle`, and every commit must be in the base or on a branch `origin` has. A worktree entry whose directory is gone (`orphan`) is a candidate unless it is locked, holds staged changes or an operation in progress, holds submodule git data or refs of its own, has a detached HEAD saved nowhere else, or a check on it fails.
 
 These ignored files do **not** keep a worktree and are deleted with it: everything in `.context/tmp/`, and, outside `.context/`, symlinks, files identical to the main checkout's copy, `.DS_Store`, dependency and cache folders such as `node_modules` and `.venv`, and `target`, `dist`, `build` or `coverage` folders at the worktree root or beside a project file. Anything else ignored under `.context/` keeps the worktree.
 
@@ -108,16 +108,21 @@ The nested-repository check does not look inside those dependency, cache and bui
 
 ### Known limits
 
-- Without `gh`, open PRs and GitHub branch protection are not checked. Without `lsof`, running processes are not checked. Both only add a warning, so read the warnings before you approve.
+- Without `gh`, open PRs and GitHub branch protection are not checked. Without `lsof`, running processes are not checked. An `origin` that is not on github.com, a failed closed-PR listing and a listing at its limit leave gaps too. All of these only add a warning, so read the warnings before you approve.
+- When `origin` is a github.com URL and `gh` is installed, a failed open-PR or protected-branch listing keeps every branch. When `lsof` is installed but reports no process, every linked worktree is kept.
+- A github.com URL is `https://github.com/...` (with or without a user name), `git@github.com:...` or `ssh://git@github.com/...`. An SSH host alias is treated as non-GitHub, so a failed listing there only warns.
+- In a fork `gh` answers for `upstream`, so with a second remote or a `gh-resolved` setting, open PRs and protected branches are listed for `origin` as well.
+- A missing worktree directory under `/Volumes`, `/mnt`, `/media` or `/run/media` whose mount point is gone too is kept. A mount point that stays as an empty folder cannot be told apart from a deleted directory, so a worktree on an unmounted disk can read as an orphan.
 - Right before each removal it re-checks only the commit, `git status` and, for Conductor, running chats. Everything else is as of the scan at the start of the clean run.
 - A branch merged by fast-forward with no PR is reported only once idle.
 - With `core.logAllRefUpdates` off, a new branch on an old commit can read as idle.
 - Without `gh`, a squash merge is missed once the base changes the same lines again. Squash detection also keeps a branch whenever it is unsure, for example when a merge attribute applies.
 - When any tracked `.gitattributes` is not a readable file on disk (a sparse checkout, for example), squash-merge detection is off for the whole repo, and a `git:` warning says so.
-- Only `origin` is consulted. If it cannot be reached, no commit counts as pushed.
+- Commits count as pushed only when `origin` has them. If it cannot be reached, none do.
+- If `origin` cannot be reached or fetched from, branches are compared with the local base branch, or with the last fetched `origin/<base>` when there is no local one, and a warning says which.
 - The process check misses an editor that keeps no process inside the worktree, and an idle chat from a tool other than Conductor is invisible.
 - Commits reachable only through a removed worktree's or branch's reflog are not detected.
-- Without Conductor tools, a workspace in a moved Conductor folder looks like a plain worktree.
+- With no Conductor tools, only a workspace under `/conductor/workspaces/` is recognised: one in a moved Conductor folder looks like a plain worktree and gets a git removal command.
 - If Conductor's "Delete branch on archive" setting is on, archiving deletes the branch too. The agent cannot read the setting.
 
 **Commit subjects and PR titles** follow [gitmoji](https://gitmoji.dev), for example `[client] :sparkles: add credit balance indicator to header`. A repo's written rules win: a commit-lint config, `.claude/castor/commit.md`, `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md` that states a format. Without one it is gitmoji, whatever past commits look like. The rules are in [commit-message.md](skills/commit/references/commit-message.md) and the emoji list in [shared/gitmoji.md](shared/gitmoji.md).

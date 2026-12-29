@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # stale-scan [--repo <abs>] [--days <n>] [--conductor <abs>]... [--in-use <abs>]...
-# [--active <abs>]...: print a JSON report of one repo's worktrees and local
+# [--last-active <iso> <abs>]...: print a JSON report of one repo's worktrees and local
 # branches, each a removal candidate or kept, with reasons. It gathers the facts;
 # stale-verdict.jq decides.
 # It never deletes anything: the commands in the report are for the caller to run.
@@ -17,13 +17,23 @@ export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="" GCM_INTERACTIVE=never GH_PROMPT_DISA
 unset GH_REPO
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# The scan's status read and the report's status_check must not drift apart.
+STATUS_FLAGS=(--porcelain --untracked-files=all --ignore-submodules=none)
 
 days=30
 repo_arg=""
 conductor_paths=()
 in_use_paths=()
-active_paths=()
+# One Conductor chat per index: when it was last active, and where.
+chat_epochs=()
+chat_paths=()
 cwds=()
+# Checks that could not run; they keep every linked worktree, or every branch.
+cwds_failed=""
+gh_failed=""
+# Takes the stderr of the git or gh call just made.
+err_file=""
+origin_stale=false
 warnings=""
 main_path=""
 # What origin and gh said; these values stand when they cannot be asked.
@@ -36,12 +46,20 @@ closed_prs=""
 gh_protected='[]'
 
 usage() {
-  echo "stale-scan: usage: stale-scan [--repo <abs>] [--days <n>] [--conductor <abs>]... [--in-use <abs>]... [--active <abs>]..." >&2
+  echo "stale-scan: usage: stale-scan [--repo <abs>] [--days <n>] [--conductor <abs>]... [--in-use <abs>]... [--last-active <iso> <abs>]..." >&2
   exit 2
 }
 
 # warn "<source>: <message>"
 warn() { warnings+="$1"$'\n'; }
+
+# Prints ": " and the first line in err_file, if any. Why: a warning alone does not
+# tell a login problem from a network one.
+because() {
+  local line=""
+  IFS= read -r line <"$err_file" || :
+  [ -z "$line" ] || printf ': %s' "$line"
+}
 
 unsupported() {
   echo "stale-scan: $1" >&2
@@ -69,7 +87,8 @@ resolved() {
 }
 
 parse_args() {
-  local real
+  local real epoch
+  local iso_form='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
   while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] && [ -n "$2" ] || usage
     case "$1" in
@@ -79,15 +98,24 @@ parse_args() {
         case "$2" in *[!0-9]* | ??????????*) usage ;; esac
         days=$((10#$2))
         ;;
-      --conductor | --in-use | --active)
+      --conductor | --in-use)
         # Resolved first: within() walks up the path as it is spelled.
         real="$(resolved "$2")"
         case "$real" in /*) ;; *) usage ;; esac
         case "$1" in
           --conductor) conductor_paths+=("$real") ;;
           --in-use) in_use_paths+=("$real") ;;
-          --active) active_paths+=("$real") ;;
         esac
+        ;;
+      --last-active)
+        [[ $2 =~ $iso_form ]] && [ "$#" -ge 3 ] && [ -n "$3" ] || usage
+        real="$(resolved "$3")"
+        case "$real" in /*) ;; *) usage ;; esac
+        # TZ=UTC0: some jq builds read the time an hour off where DST applies.
+        epoch="$(TZ=UTC0 jq -n --arg t "$2" '$t | sub("\\.[0-9]+"; "") | fromdateiso8601')" || usage
+        chat_epochs+=("$epoch")
+        chat_paths+=("$real")
+        shift
         ;;
       *) usage ;;
     esac
@@ -145,8 +173,11 @@ live_remote() {
   local out sha ref names=""
   git -C "$repo" remote get-url origin >/dev/null 2>&1 \
     || { warn "remote: there is no origin; no commit counts as pushed"; return 0; }
-  out="$(git -C "$repo" ls-remote --symref origin HEAD 'refs/heads/*' 2>/dev/null </dev/null)" \
-    || { warn "remote: cannot reach origin; no commit counts as pushed"; return 0; }
+  out="$(git -C "$repo" ls-remote --symref origin HEAD 'refs/heads/*' 2>"$err_file" </dev/null)" || {
+    origin_stale=true
+    warn "remote: cannot reach origin; no commit counts as pushed$(because)"
+    return 0
+  }
   while IFS=$'\t' read -r sha ref; do
     case "$ref" in
       HEAD) [[ $sha != "ref: refs/heads/"* ]] || remote_default=${sha#ref: refs/heads/} ;;
@@ -163,17 +194,14 @@ live_remote() {
 # refspecs, which can name local branches, out of it.
 fetch() {
   git -C "$repo" fetch --quiet --no-prune --no-tags --no-auto-maintenance --no-recurse-submodules \
-    --no-write-fetch-head --refmap= origin "$@" >/dev/null 2>&1 </dev/null
+    --no-write-fetch-head --refmap= origin "$@" >/dev/null 2>"$err_file" </dev/null
 }
 
-# Sets base and common_dir. base-branch and castor-config answer for the current
-# directory, so they run inside the scanned repo.
+# Sets base. base-branch and castor-config answer for the current directory, so
+# they run inside the scanned repo.
 resolve_base() {
   local out name
   base=""
-  common_dir="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)" \
-    || cannot "cannot find the git directory"
-  check_ref_dirs
   if out="$(cd "$repo" && "$HERE/base-branch" 2>&1)"; then
     base=${out##*$'\n'}
   else
@@ -195,19 +223,36 @@ resolve_base() {
 fetch_origin() {
   # Read before the fetch: it rewrites a tracking ref it cannot read.
   has_ref "refs/remotes/origin/$base" || :
-  [ "$remote_heads" = null ] || fetch '+refs/heads/*:refs/remotes/origin/*' \
-    || warn "remote: fetch failed; remote-tracking refs may be out of date"
+  [ "$remote_heads" = null ] || fetch '+refs/heads/*:refs/remotes/origin/*' || {
+    origin_stale=true
+    warn "remote: fetch failed; remote-tracking refs may be out of date$(because)"
+  }
   # Only shas held locally: rev-list fails on a missing one. A commit on a head
   # left out here counts as unsaved.
   live_excludes="$(printf '%s' "$live_shas" \
     | git -C "$repo" cat-file --batch-check='%(objectname) %(objecttype)' \
-    | awk '$2 == "commit" { print "^" $1 }')" || live_excludes=""
+    | awk '$2 == "commit" { print "^" $1 }')" || {
+    live_excludes=""
+    warn "remote: cannot read which heads of origin are held locally; pushed commits were not counted"
+  }
 }
 
 # Sets comparison to the ref of $base that branches are compared with.
 resolve_comparison() {
+  # A stale origin/<base> can hold commits origin has since dropped, and a branch
+  # merged only into those would read as merged.
+  if [ "$origin_stale" = true ] && has_ref "refs/heads/$base"; then
+    comparison="refs/heads/$base"
+    warn "remote: compared with the local $base, as origin's could not be refreshed"
+    return 0
+  fi
   comparison="refs/remotes/origin/$base"
-  has_ref "$comparison" || comparison="refs/heads/$base"
+  if has_ref "$comparison"; then
+    [ "$origin_stale" = false ] \
+      || warn "remote: origin/$base is the last fetched copy and may be out of date"
+    return 0
+  fi
+  comparison="refs/heads/$base"
   has_ref "$comparison" || cannot "no ref for base branch '$base'"
 }
 
@@ -233,32 +278,74 @@ process_cwds() {
       cwds+=("$dir")
     done <<<"$out" || cwds=()
   fi
-  [ "${#cwds[@]}" -gt 0 ] || warn "lsof: no working directories from lsof; running processes were not checked"
+  [ "${#cwds[@]}" -eq 0 ] || return 0
+  warn "lsof: no working directories from lsof; running processes were not checked"
+  # An installed lsof that finds nothing has failed; a missing one only warns.
+  ! command -v lsof >/dev/null 2>&1 || cwds_failed=processes
 }
 
 # gh_list <what> <limit> <jq filter> <gh args>...: sets the caller's listing. A
-# failed call or a full page is a warning, never a silent "none".
+# failed call or a full page is a warning, never a silent "none"; a failed call
+# also returns 1.
 gh_list() {
   local what=$1 limit=$2 filter=$3 out count
   shift 3
-  out="$(cd "$repo" && gh "$@" 2>/dev/null </dev/null)" \
+  out="$(cd "$repo" && gh "$@" 2>"$err_file" </dev/null)" \
     && listing="$(printf '%s' "$out" \
       | jq -cs "if (.[0] | type) == \"array\" then .[0] | map($filter) else error(\"no list\") end" 2>/dev/null)" \
-    || { listing='[]'; warn "gh: cannot list $what; they were not checked"; return 0; }
+    || { listing='[]'; warn "gh: cannot list $what; they were not checked$(because)"; return 1; }
   count="$(printf '%s' "$listing" | jq length)" || cannot "cannot count $what"
   [ "$count" -lt "$limit" ] || warn "gh: the listing of $what reached its limit of $limit; some may be missing"
 }
 
-# Sets open_prs, closed_prs (one "number state head name" line each, \x1f between)
-# and gh_protected.
+# Prints O/R when origin is on github.com. An SSH host alias is not recognised.
+github_slug() {
+  local url
+  # [@], so the repo's leak check does not read these as email addresses. No "/"
+  # in a user name: another host's path must not pass for github.com.
+  local form='^(https://([^/]*[@])?github\.com/|git[@]github\.com:|ssh://git[@]github\.com/)(.*)$'
+  url="$(git -C "$repo" config remote.origin.url)" || return 0
+  [[ $url =~ $form ]] || return 0
+  # A trailing slash goes first: gh rejects "O/R/", and a failed listing keeps
+  # every branch.
+  url=${BASH_REMATCH[3]%/}
+  printf '%s\n' "${url%.git}"
+}
+
+# keeping_list <check> <gh_list args>...: a listing that protects branches, so for
+# a github.com origin its failure is a failed check. In a fork gh answers for
+# upstream, so origin is listed too; origin alone would miss PRs raised there.
+keeping_list() {
+  local check=$1 ok=true first
+  shift
+  gh_list "$@" || ok=false
+  if [ "$origin_too" = true ]; then
+    first=$listing
+    export GH_REPO="$slug"
+    gh_list "$@" || ok=false
+    unset GH_REPO
+    listing="$(printf '%s\n' "$first" "$listing" | jq -cs 'add | unique')" \
+      || cannot "cannot join the listings of $1"
+  fi
+  [ "$ok" = true ] || [ -z "$slug" ] || gh_failed+=" $check"
+}
+
+# Sets open_prs, closed_prs (one "number state head name" line each, \x1f between),
+# gh_protected and gh_failed.
 github_facts() {
-  local listing
-  gh_list "open PRs" 1000 .headRefName pr list --state open --limit 1000 --json headRefName
+  local listing slug="" origin_too=false
+  ! command -v gh >/dev/null 2>&1 || slug="$(github_slug)"
+  if [ -n "$slug" ] && { [ "$(git -C "$repo" remote)" != origin ] \
+    || git -C "$repo" config --get-regexp '^remote\..*\.gh-resolved$' >/dev/null; }; then
+    origin_too=true
+  fi
+  keeping_list open-prs "open PRs" 1000 .headRefName pr list --state open --limit 1000 --json headRefName
   open_prs=$listing
   gh_list "closed PRs" 1000 '"\(.number)\u001f\(.state)\u001f\(.headRefOid)\u001f\(.headRefName)"' \
-    pr list --state closed --limit 1000 --json number,headRefName,headRefOid,state
+    pr list --state closed --limit 1000 --json number,headRefName,headRefOid,state || :
   closed_prs="$(printf '%s' "$listing" | jq -r '.[]')" || cannot "cannot read the closed PRs"
-  gh_list "protected branches" 100 .name api 'repos/{owner}/{repo}/branches?protected=true&per_page=100'
+  keeping_list protected-branches "protected branches" 100 .name \
+    api 'repos/{owner}/{repo}/branches?protected=true&per_page=100'
   gh_protected=$listing
 }
 
@@ -275,7 +362,7 @@ fetch_pr_heads() {
     git -C "$repo" cat-file -e "$head^{commit}" 2>/dev/null || wanted+=("refs/pull/$number/head")
   done <<<"$closed_prs" || cannot "cannot read the closed PRs"
   [ "${#wanted[@]}" -eq 0 ] || fetch "${wanted[@]}" \
-    || warn "remote: cannot fetch PR heads; some branches may be kept"
+    || warn "remote: cannot fetch PR heads; some branches may be kept$(because)"
 }
 
 # Sets the caller's on_comparison, first_parent and unsaved for commit $1, and
@@ -404,7 +491,7 @@ own_commits() {
 
 # branch_facts <name> <sha> <upstream remote> <upstream>
 branch_facts() {
-  local on_comparison=false first_parent=false unsaved=0 own="" failed=""
+  local on_comparison=false first_parent=false unsaved=0 own="" failed=$gh_failed
   local content=false pr_merged=false pr_closed=false
   local has_reflog=false first_at=0 last_at=0
   compare_tip "$2"
@@ -445,7 +532,17 @@ absent() {
     dir=${dir%/*}
     dir=${dir:-/}
   done
-  [ "$dir" != "$1" ] && [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ]
+  [ "$dir" != "$1" ] && [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] && ! mount_parent "$dir"
+}
+
+# True for a directory that disks are mounted in. Why: an unmounted disk takes its
+# mount point with it, so what was below is not known to be gone.
+mount_parent() {
+  case "$1" in
+    /media/*/* | /run/media/*/*) return 1 ;;
+    /Volumes | /mnt | /media | /media/* | /run/media | /run/media/*) return 0 ;;
+  esac
+  return 1
 }
 
 # Prints the admin directory of the worktree at $1; fails unless exactly one
@@ -689,16 +786,27 @@ conductor_managed() {
   return 1
 }
 
-# Sets the caller's in_use (a process or an --in-use path) and active (an --active
-# path) for worktree $1.
+# Sets the caller's in_use (a process or an --in-use path) for worktree $1.
 find_users() {
   # The + form: bash 3.2 with set -u rejects "${empty[@]}".
   if any_within "$1" ${cwds[@]+"${cwds[@]}"} ${in_use_paths[@]+"${in_use_paths[@]}"}; then
     in_use=true
   fi
-  if any_within "$1" ${active_paths[@]+"${active_paths[@]}"}; then
-    active=true
-  fi
+  [ "$main" = true ] || failed="$failed $cwds_failed"
+}
+
+# Sets the caller's chat_at to the latest --last-active time at or below worktree
+# $1. The paths are compared as text too: -ef matches nothing once the directory
+# is gone.
+latest_chat() {
+  local i
+  for ((i = 0; i < ${#chat_paths[@]}; i++)); do
+    [ "${chat_epochs[i]}" -gt "$chat_at" ] || continue
+    if [[ ${chat_paths[i]} == "$1" || ${chat_paths[i]} == "$1"/* ]] \
+      || within "${chat_paths[i]}" "$1"; then
+      chat_at=${chat_epochs[i]}
+    fi
+  done
 }
 
 # Sets worktree_facts' locals for a worktree whose directory is there.
@@ -713,10 +821,9 @@ present_facts() {
   top="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null)" || top=""
   # git status exits 0 when it cannot open a directory and only warns, so stderr
   # is read too and any output keeps the item. LC_ALL=C keeps the prefix English.
-  # The report's status_check (stale-verdict.jq) repeats this test; change both.
+  # The report's status_check (stale-verdict.jq) repeats this read.
   if [ "$top" != "$real" ] \
-    || ! status="$(LC_ALL=C git -C "$path" status --porcelain --untracked-files=all \
-      --ignore-submodules=none 2>&1)"; then
+    || ! status="$(LC_ALL=C git -C "$path" status "${STATUS_FLAGS[@]}" 2>&1)"; then
     failed="status"
   elif [ -n "$status" ]; then
     case $'\n'"$status" in
@@ -765,8 +872,8 @@ gone_facts() {
 worktree_facts() {
   local path=$1 sha=$2 branch=$3 main=$5
   local missing=false current=false dirty=false in_use=false operation="" operation_branch=""
-  local unsaved=null on_comparison=null first_parent=null failed="" blocking=""
-  local git_dir="" active=false has_reflog=false first_at=0 last_at=0 created_at=0 conductor=false
+  local unsaved=0 on_comparison=false first_parent=false failed="" blocking=""
+  local git_dir="" chat_at=0 has_reflog=false first_at=0 last_at=0 created_at=0 conductor=false
   ! conductor_managed "$path" || conductor=true
   if [ -d "$path" ]; then
     present_facts
@@ -775,8 +882,8 @@ worktree_facts() {
     if absent "$path"; then missing=true; else failed="directory"; fi
     gone_facts
   fi
+  latest_chat "$path"
   if [ -z "$branch" ]; then
-    unsaved=0 on_comparison=false first_parent=false
     compare_tip "$sha"
     commit_date "$sha"
   fi
@@ -794,7 +901,7 @@ worktree_facts() {
     --argjson locked "$4" --argjson main "$main" --argjson missing "$missing" \
     --argjson current "$current" --argjson dirty "$dirty" --argjson in_use "$in_use" \
     --argjson unsaved "$unsaved" --argjson on_comparison "$on_comparison" \
-    --argjson first_parent "$first_parent" --argjson active "$active" --argjson created_at "$created_at" \
+    --argjson first_parent "$first_parent" --argjson chat_at "$chat_at" --argjson created_at "$created_at" \
     --argjson last_at "$last_at" --argjson has_reflog "$has_reflog" --argjson conductor "$conductor" '
     def optional: if . == "" then null else . end;
     [inputs | select(. != "")] as $blocking
@@ -802,7 +909,7 @@ worktree_facts() {
     {worktree: {$path, $sha, branch: ($branch | optional), $main, $current, $locked, $missing,
       $dirty, hidden_edits: of("H "), ignored: of("I "), nested_repos: of("N "), worktree_refs: of("R "),
       operation: ($operation | optional), operation_branch: ($operation_branch | optional),
-      $in_use, $active, $conductor, $unsaved, $on_comparison, $first_parent,
+      $in_use, $chat_at, $conductor, $unsaved, $on_comparison, $first_parent,
       $created_at, $last_at, $has_reflog, check_failed: ($failed / " " - [""])}}'
 }
 
@@ -836,14 +943,17 @@ worktree_stream() {
 
 # Joins the streamed items into the facts document stale-verdict.jq reads.
 facts_json() {
-  # The two lists a large repo makes long are read as files. Why: Linux caps one
+  # The lists a large repo makes long are read as files. Why: Linux caps one
   # argument at 128 KB.
   jq -n --arg repo "$repo" --arg base "$base" --argjson days "$days" --arg origin_head "$origin_head" \
-    --arg warnings "$warnings" --arg stashes "$stashes" --argjson protected "$gh_protected" \
+    --arg warnings "$warnings" --argjson protected "$gh_protected" \
+    --arg status_args "${STATUS_FLAGS[*]}" \
+    --rawfile stashes <(printf '%s' "$stashes") \
     --slurpfile remote_heads <(printf '%s' "$remote_heads") \
     --slurpfile open <(printf '%s' "$open_prs") '
     [inputs] as $items
-    | {$repo, $base, $days, now: (now | floor), remote_heads: $remote_heads[0], prs: {open: $open[0]},
+    | {$repo, $base, $days, $status_args, now: (now | floor), remote_heads: $remote_heads[0],
+       prs: {open: $open[0]},
        warnings: ($warnings / "\n" - [""]),
        protected: (([$origin_head] - [""]) + $protected),
        stashes: [$stashes / "\n" | .[] | select(. != "") | split("\u001f")
@@ -851,33 +961,24 @@ facts_json() {
        branches: [$items[].branch | values], worktrees: [$items[].worktree | values]}'
 }
 
-main() {
-  local report origin_head rc=0
-  parse_args "$@"
-  check_tools
-
-  caller="$(pwd -P)" || cannot "cannot read the current directory"
-  repo="$(git -C "${repo_arg:-.}" rev-parse --show-toplevel 2>/dev/null)" \
-    || cannot "not a git work tree: ${repo_arg:-$PWD}"
-  # BatchMode: ssh asks for a passphrase on the terminal, not through git.
+# BatchMode: ssh asks for a passphrase on the terminal, not through git.
+disable_ssh_prompts() {
   GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-$(git -C "$repo" config core.sshCommand || echo "${GIT_SSH:-ssh}")}"
   export GIT_SSH_COMMAND="$GIT_SSH_COMMAND -o BatchMode=yes"
+}
 
-  live_remote
-  resolve_base
-  fetch_origin
-  resolve_comparison
+# Sets origin_head to the branch origin/HEAD names, empty when it is unset.
+read_origin_head() {
+  local rc=0
   origin_head="$(git -C "$repo" symbolic-ref --quiet refs/remotes/origin/HEAD)" || rc=$?
   # 1 means unset. Any other failure leaves a protected branch unknown.
   [ "$rc" -le 1 ] || cannot "cannot read origin/HEAD"
   origin_head=${origin_head#refs/remotes/origin/}
+}
 
-  first_parent_line="$(git -C "$repo" rev-list --first-parent "$comparison")" \
-    || cannot "cannot list the history of $comparison"
-  list_stashes
-  check_attribute_files
-  [ "$attributes_on_disk" = true ] \
-    || warn "git: cannot confirm every tracked .gitattributes is on disk; squash merges were not checked"
+# Sets refs, one "name sha upstream-remote upstream" line per local branch.
+list_branches() {
+  local ref_warnings
   # "refs/heads/" is stripped here, once. An upstream that is not a branch keeps
   # its refs/ prefix, which stale-verdict.jq tests.
   refs="$(git -C "$repo" for-each-ref \
@@ -890,6 +991,37 @@ main() {
   ref_warnings="$(LC_ALL=C git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>&1 >/dev/null \
     | LC_ALL=C sed 's/^./git: &/')" || cannot "cannot list local branches"
   warn "$ref_warnings"
+}
+
+main() {
+  local report origin_head
+  # First: parse_args needs jq.
+  check_tools
+  parse_args "$@"
+
+  caller="$(pwd -P)" || cannot "cannot read the current directory"
+  repo="$(git -C "${repo_arg:-.}" rev-parse --show-toplevel 2>/dev/null)" \
+    || cannot "not a git work tree: ${repo_arg:-$PWD}"
+  disable_ssh_prompts
+  err_file="$(mktemp "${TMPDIR:-/tmp}/stale-scan.XXXXXX")" || cannot "cannot make a temporary file"
+  trap 'rm -f "$err_file"' EXIT
+
+  live_remote
+  common_dir="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)" \
+    || cannot "cannot find the git directory"
+  check_ref_dirs
+  resolve_base
+  fetch_origin
+  resolve_comparison
+  read_origin_head
+
+  first_parent_line="$(git -C "$repo" rev-list --first-parent "$comparison")" \
+    || cannot "cannot list the history of $comparison"
+  list_stashes
+  check_attribute_files
+  [ "$attributes_on_disk" = true ] \
+    || warn "git: cannot confirm every tracked .gitattributes is on disk; squash merges were not checked"
+  list_branches
   github_facts
   fetch_pr_heads
   process_cwds
