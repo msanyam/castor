@@ -18,7 +18,6 @@ Restricted YAML: scalars, flow lists `[a, b]`, one level of nesting, and the blo
 version: 1
 base_branch: main
 ledger: docs/castor/ledger.jsonl
-verify: [npm test, "npm run lint"]
 ship: [castor:commit, castor:share-pr]
 worktree:
   seed_files: [.env, .claude/settings.local.json]
@@ -44,7 +43,6 @@ An item that contains a comma must be double-quoted.
 3. **Propose each key from its source.**
    - `version`: `1`.
    - `base_branch`: the branch `origin/HEAD` points at (`git symbolic-ref --short refs/remotes/origin/HEAD`, minus the `origin/` prefix). If `origin/HEAD` is unset, leave the key out and say so.
-   - `verify`: the test, lint and type-check commands in the `CLAUDE.md` command block. If there is none, leave it out.
    - `ship`: the default shown above.
    - `writers:` and `reviewers:`: list the agents available in this session besides castor's own, and offer each as a writer or a reviewer. Add a `when:` line only when the human gives a condition.
    - `worktree`: ask which gitignored files a new worktree needs (`seed_files`, `seed_any_of`), the install commands, and any extra setup script. Write only what the human names. Never guess a file list.

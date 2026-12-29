@@ -11,7 +11,7 @@ Record which tasks a PR covers, so each PR of an initiative shows what is done a
 
 - **After `castor:share-pr` creates or updates a PR:** that PR. Why: the checklist lives in the PR body, so the PR must exist first.
 - **"Add the task checklist" or "refresh the task checklist":** the PR number or URL the human gives, else the branch's PR, else ask. Why: after a merge the human is often on the base branch, which has no PR.
-- An add or refresh runs in this thread, not a background agent, and pushes nothing. Why: it may have to ask which PR, and nobody asked for a push.
+- An add or refresh runs in this thread, not a background agent. It skips `castor:share-pr` sections 1-5 and "Not done", and pushes nothing. Why: it may have to ask which PR, the PR may need no edit, and nobody asked for a push.
 - **A given URL** must start with `<repo url>/pull/`, where `gh repo view --json url -q .url` prints `<repo url>`. Otherwise stop and say so. Why: the script takes only a number, so it would edit the same-numbered PR here.
 
 On every path, look the PR up, by its number after a create or update. Why: **Source** needs `isCrossRepository` and `author`, and an updated PR can be from a fork.

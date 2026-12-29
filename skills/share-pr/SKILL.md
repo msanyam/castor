@@ -1,6 +1,6 @@
 ---
 name: share-pr
-description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit; castor:commit-and-share-pr does both. Also adds or refreshes a PR's task checklist.
+description: Use when the work is done and the human wants a pull request, to open one or to refresh an existing one for the current branch. Prefer it over finishing-a-development-branch for that; finishing-a-development-branch stays the route for merge, keep or discard choices. Does NOT commit; castor:commit-and-share-pr does both. Also does PR task checklists.
 ---
 
 # share-pr
@@ -10,6 +10,10 @@ One skill for pull requests. It creates a draft PR when the branch has none, and
 Prefer this skill when the work is done and the human wants a PR. `finishing-a-development-branch` stays the route when the human wants to choose between merge, keep or discard. Why: the `triggering-finishing-a-development-branch` sentinel must still route there.
 
 **Not done until `gh pr create` or `gh pr edit` has run and succeeded.** If `gh` fails, report its error and stop. Why: the source skill found that writing the design text has zero effect on the PR by itself.
+
+## Run it in the background
+
+In the main thread, read `${CLAUDE_PLUGIN_ROOT}/shared/background-chore.md` and follow it instead of the steps below. Run the steps here when this thread is `castor:chore-runner`, there is no `Agent` tool, or the user asks for it here. Why: the main thread should spend only a few lines on a chore.
 
 ## 1. Preconditions
 
@@ -59,7 +63,7 @@ Then wait for everything launched.
 - **The push failed.** Stop and report it. Do not call `gh`. Why: the branch is not on the remote, so `gh` would describe the wrong commits.
 - **The push was rejected as non-fast-forward.** Report it and stop. Never force-push.
 - **A hook rejected the push.** Read every failure before fixing any. Land the fix as a new commit through `castor:commit`, then run this skill again. Why: each retry restarts the hook suite from the first hook.
-- **A writer returned BLOCKED, NEEDS_CONTEXT or nothing.** Put `## <Section>: not generated (<writer> failed)` in its place in the body. Do not write that section yourself.
+- **A writer returned BLOCKED, NEEDS_CONTEXT or nothing.** Put `## <Section>: not generated (<writer> failed)` in its place in the body. Do not write that section yourself. On an update, keep the section the PR body already has and report it as not refreshed. Why: a full refresh would otherwise replace a good section on a live PR with a failure line.
 
 ## 4. Create
 
@@ -88,9 +92,7 @@ Print the PR URL and say the PR was updated.
 
 ## Task checklist
 
-After create or update, or to add or refresh the list, Read `${CLAUDE_PLUGIN_ROOT}/shared/task-checklist.md` and follow it. Why: it needs the PR. For the latter, skip sections 1-5 and "Not done", and push nothing. Why: the PR may need no edit, and nobody asked for a push.
-
-In a body rewrite, keep the `castor-tasks:start` to `castor-tasks:end` block. Why: it holds the task record.
+After create or update, or alone to add or refresh it, Read `${CLAUDE_PLUGIN_ROOT}/shared/task-checklist.md` and follow it. In a body rewrite, keep `castor-tasks:start` to `castor-tasks:end`. Why: it holds the task record.
 
 ## Body
 
@@ -132,4 +134,4 @@ Sections, in this order:
 
 ## Reporting
 
-Report the PR URL, whether it was created or updated, any section marked not generated, and what the task checklist did. If the diff covers unrelated concerns, flag it instead of bundling it into one description.
+Report the PR URL, whether it was created or updated, any section marked not generated or kept as not refreshed, and the checklist result. If the diff covers unrelated concerns, flag it instead of bundling it into one description.
