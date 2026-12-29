@@ -39,7 +39,7 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `castor:resolve-pr-comments` | A pull request has AI review comments that need triage. |
 | `castor:improve-agents` | `/castor:improve-agents`: turn human feedback on agent-written work into small, evidence-backed edits to the repo's agents, skills and guidelines, then open a draft PR after you approve the push. |
 
-**Agents** (dispatched by the skills above, not invoked directly):
+**Agents** (dispatched by the skills above, not invoked directly; the exception is `stale-cleaner`, which no skill dispatches, so you ask for it):
 
 | Agent | What it does |
 |---|---|
@@ -52,6 +52,73 @@ Claude Code plugin for building features in existing codebases: a brainstorm, pl
 | `hld-writer` | Writes a one-screen high-level design (problem, goals, architecture diagram), before code exists or from existing code. |
 | `work-manager` | Builds one slice of an approved plan: sizes it, runs the test-writer and writer pairs in parallel, reviews each task and returns a slice report. |
 | `agents-improver` | Turns human feedback on agent-written work into small, evidence-backed rule edits in a worktree; it never commits or pushes. |
+| `stale-cleaner` | Reports stale worktrees, branches and Conductor workspaces in one repo with the evidence for each, then removes only the ids you name. |
+
+## Stale cleaner
+
+Ask the session to run the `castor:stale-cleaner` agent on a repo. It takes two runs, because the agent cannot ask you itself: the session shows you the report and passes back the ids you picked.
+
+1. Report. It deletes nothing (it does fetch from `origin`).
+
+   ```text
+   mode=report [repo=<absolute path>] [days=<n>]
+   ```
+
+2. Clean. It scans again and acts only on listed ids that are still candidates. There is no "all".
+
+   ```text
+   mode=clean [repo=<absolute path>] [days=<n>]
+   targets:
+   branch:<name>@<sha>
+   worktree:<path>@<sha>
+   ```
+
+Copy the ids from the report. Each carries the commit you saw, so a branch or worktree that has moved since is skipped. To delete a branch that is checked out in a worktree, list the worktree's id too. One run covers one repo; `days` defaults to 30.
+
+A Conductor workspace is archived through Conductor's tools, not removed with git. Where the agent recognises a workspace but cannot check its chats, it lists it for you to archive yourself. If Conductor's tools are there but listing its repositories or workspaces fails, a clean run removes no worktree at all, so their branches are skipped too. With no Conductor tools, only a workspace under `/conductor/workspaces/` is recognised: one in a moved Conductor folder looks like a plain worktree and gets a git removal command.
+
+It needs git 2.38 or later and `jq`. `gh` and `lsof` are optional, and the report warns about what it could not check without them.
+
+**Agent or cleanup skills?** Use the agent when a model or another agent has to run the cleanup, when you have Conductor workspaces to archive, or when you want more evidence (closed PRs, age, squash merges without `gh`) and more checks (stashes, running chats, processes, ignored files). Use `git-branch-cleanup` for remote branches, which the agent never touches, and either skill when you want to run the cleanup yourself and confirm it in the same session.
+
+### What it may delete
+
+A branch is a candidate with at least one of these and no blocker:
+
+| Evidence | Meaning |
+|---|---|
+| `merged` | the tip is in the base branch but not on its first-parent line |
+| `squash-merged` | the branch changed something, and merging it into the base now changes nothing |
+| `pr-merged` | a merged PR from this branch name (or its upstream's) has a head that is the tip or contains it |
+| `pr-closed` | the same for a PR closed **without merging** |
+| `upstream-gone` | its upstream branch no longer exists on `origin` |
+| `idle` | no commit, reflog entry or Conductor chat activity for `days` days. Idle is not the same as finished |
+
+For `upstream-gone` and `idle`, every commit must also be in the base or on a branch that `origin` has now. `pr-merged`, `pr-closed` and `squash-merged` waive that, so deleting the branch can drop commits that are on no branch. A clean run prints a `git -C <repo> branch <name> <sha>` line that brings them back until git collects them; the report before it prints none.
+
+A branch is kept when it is the base branch or has a protected name (`main`, `develop`, `release/*` and the like, or protected on GitHub), is checked out in the current, main or a kept worktree, has a stash or an open PR, or is being rebased or bisected.
+
+A worktree takes its branch's evidence and blockers. It is also kept when it is locked, under a day old, in use (a process inside it, or a running or waiting Conductor chat), in the middle of a merge or similar operation, or holds anything that would be lost with it: uncommitted or untracked files, hidden edits, a nested repository or submodule data, refs of its own, or ignored files found nowhere else. Any check that fails keeps the item.
+
+A detached worktree is judged on its HEAD: its evidence is `merged` or `idle`, and every commit must be in the base or on a branch `origin` has. A worktree entry whose directory is gone (`orphan`) is a candidate unless it is locked, holds staged changes or an operation in progress, has a detached HEAD saved nowhere else, or a check on it fails.
+
+These ignored files do **not** keep a worktree and are deleted with it: everything in `.context/tmp/`, and, outside `.context/`, symlinks, files identical to the main checkout's copy, `.DS_Store`, dependency and cache folders such as `node_modules` and `.venv`, and `target`, `dist`, `build` or `coverage` folders at the worktree root or beside a project file. Anything else ignored under `.context/` keeps the worktree.
+
+The nested-repository check does not look inside those dependency, cache and build folders either, and their ignored files are skipped. A clone there, unpushed commits included, is deleted with the worktree.
+
+### Known limits
+
+- Without `gh`, open PRs and GitHub branch protection are not checked. Without `lsof`, running processes are not checked. Both only add a warning, so read the warnings before you approve.
+- Right before each removal it re-checks only the commit, `git status` and, for Conductor, running chats. Everything else is as of the scan at the start of the clean run.
+- A branch merged by fast-forward with no PR is reported only once idle.
+- With `core.logAllRefUpdates` off, a new branch on an old commit can read as idle.
+- Without `gh`, a squash merge is missed once the base changes the same lines again. Squash detection also keeps a branch whenever it is unsure, for example when a merge attribute applies.
+- When any tracked `.gitattributes` is not a readable file on disk (a sparse checkout, for example), squash-merge detection is off for the whole repo, and a `git:` warning says so.
+- Only `origin` is consulted. If it cannot be reached, no commit counts as pushed.
+- The process check misses an editor that keeps no process inside the worktree, and an idle chat from a tool other than Conductor is invisible.
+- Commits reachable only through a removed worktree's or branch's reflog are not detected.
+- Without Conductor tools, a workspace in a moved Conductor folder looks like a plain worktree.
+- If Conductor's "Delete branch on archive" setting is on, archiving deletes the branch too. The agent cannot read the setting.
 
 **Commit subjects and PR titles** follow [gitmoji](https://gitmoji.dev), for example `[client] :sparkles: add credit balance indicator to header`. A repo's written rules win: a commit-lint config, `.claude/castor/commit.md`, `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md` that states a format. Without one it is gitmoji, whatever past commits look like. The rules are in [commit-message.md](skills/commit/references/commit-message.md) and the emoji list in [shared/gitmoji.md](shared/gitmoji.md).
 
@@ -131,7 +198,8 @@ Layout:
 .claude-plugin/marketplace.json   makes this repo installable as a marketplace
 skills/<name>/SKILL.md            one directory per skill
 agents/<name>.md                  one file per agent
-shared/                           files read by more than one skill or agent (manifest reader, rubrics, gitmoji list)
+shared/                           files read by more than one skill or agent (manifest reader, rubrics, gitmoji list),
+                                  and the stale cleaner's scan script and verdict rules
 ```
 
 Contributor rules, upstream merge steps, and tests are in `AGENTS.md`.
@@ -140,9 +208,9 @@ To release, bump `version` in both `plugin.json` and `marketplace.json` (`claude
 
 ## Safety model
 
-- Nothing is deleted without a confirmation that lists the exact items.
-- Worktrees are removed without `--force`; branches are deleted only when their exact tip is proven merged.
-- Remote deletes need their own confirmation and cover only your own branches.
-- If your permission rules deny a delete (for example `git branch -d`), the skill stops and prints the commands for you to run instead of working around the denial.
+- Nothing is deleted without a confirmation that lists the exact items. For `stale-cleaner`, naming ids in a clean run is that confirmation, so whoever writes the `targets:` list is approving. One exception: with Conductor's "Delete branch on archive" setting on, archiving a workspace also deletes its branch, named or not.
+- Worktrees are removed without `--force`. The two cleanup skills delete a branch only when its exact tip is proven merged. `stale-cleaner` also accepts a closed PR, a deleted upstream, idleness or a squash merge found without GitHub: see [What it may delete](#what-it-may-delete).
+- Remote deletes need their own confirmation and cover only your own branches. `stale-cleaner` deletes no remote branch.
+- If your permission rules deny a delete (for example `git branch -d`), the skill or agent stops that delete and prints the commands for you to run instead of working around the denial. `stale-cleaner` runs `git -C <repo> branch -D` and `git -C <repo> worktree remove`, and archives through Conductor's `ArchiveWorkspaces` tool, so a rule meant to stop it has to match those.
 
-Includes content from [superpowers](https://github.com/obra/superpowers) by Jesse Vincent, MIT; see LICENSE. The emoji list is from [gitmoji](https://gitmoji.dev) by Carlos Cuesta, MIT; see [shared/gitmoji.LICENSE](shared/gitmoji.LICENSE).
+Includes content from [superpowers](https://github.com/obra/superpowers) by Jesse Vincent, MIT; see LICENSE. The emoji list is from [gitmoji](https://gitmoji.dev) by Carlos Cuesta, MIT; see [shared/gitmoji.LICENSE](shared/gitmoji.LICENSE). The stale cleaner borrows techniques, not code: the squash-merge test, the minimum worktree age and keeping an orphan with staged work follow [worktrunk](https://github.com/max-sixty/worktrunk); counting a tip anywhere in a PR's commits and always keeping an open PR follow [gh-poi](https://github.com/seachicken/gh-poi).

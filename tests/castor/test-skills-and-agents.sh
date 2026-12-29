@@ -37,7 +37,7 @@ ORCHESTRATORS="work-manager code-reviewer agents-improver"
 # Why: each agent reads .claude/castor/<agent>.md first (for example
 # `agents/lld-reviewer.md` `## Before reviewing`), so a repo can add per-agent
 # conventions without editing the plugin.
-CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver"
+CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver stale-cleaner"
 # Paths that must stay free of local paths and emails; absent paths are skipped.
 # Why: the repo is public.
 LEAK_PATHS="skills/implement-feature skills/spec-review skills/castor-init skills/worktree skills/code-review skills/pr-review skills/commit skills/share-pr skills/commit-and-share-pr skills/resolve-pr-comments skills/improve-agents agents shared docs/contract.md docs/migration.md tests/castor/fixtures"

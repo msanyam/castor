@@ -1,0 +1,902 @@
+#!/usr/bin/env bash
+# stale-scan [--repo <abs>] [--days <n>] [--conductor <abs>]... [--in-use <abs>]...
+# [--active <abs>]...: print a JSON report of one repo's worktrees and local
+# branches, each a removal candidate or kept, with reasons. It gathers the facts;
+# stale-verdict.jq decides.
+# It never deletes anything: the commands in the report are for the caller to run.
+# Why: the user's permission rules match the caller's command text, so a delete in
+# here would get past them. Its fetches move remote-tracking refs only.
+# Needs git >= 2.38 and jq; uses gh and lsof when present. Exit 0: report printed.
+# Exit 1: cannot classify. Exit 2: usage, or git or jq missing or too old.
+set -euo pipefail
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
+export GIT_OPTIONAL_LOCKS=0
+# Nobody is at the keyboard to answer a prompt, and a hang never becomes a warning.
+export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="" GCM_INTERACTIVE=never GH_PROMPT_DISABLED=1
+# gh must answer for the scanned repo: another repo's PRs prove the wrong branches.
+unset GH_REPO
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+days=30
+repo_arg=""
+conductor_paths=()
+in_use_paths=()
+active_paths=()
+cwds=()
+warnings=""
+main_path=""
+# What origin and gh said; these values stand when they cannot be asked.
+remote_heads=null
+remote_default=""
+live_shas=""
+live_excludes=""
+open_prs='[]'
+closed_prs=""
+gh_protected='[]'
+
+usage() {
+  echo "stale-scan: usage: stale-scan [--repo <abs>] [--days <n>] [--conductor <abs>]... [--in-use <abs>]... [--active <abs>]..." >&2
+  exit 2
+}
+
+# warn "<source>: <message>"
+warn() { warnings+="$1"$'\n'; }
+
+unsupported() {
+  echo "stale-scan: $1" >&2
+  exit 2
+}
+
+# cannot <message> [failed helper's output]: exit 1.
+cannot() {
+  echo "stale-scan: $1" >&2
+  [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/stale-scan: /' >&2
+  exit 1
+}
+
+# Prints $1 as `pwd -P` spells it. For a directory that is gone, the nearest one
+# still there is resolved and the rest kept: an orphan's path has to match too.
+resolved() {
+  local dir=${1%/} rest="" real
+  until real="$(cd "${dir:-/}" 2>/dev/null && pwd -P)"; do
+    [[ $dir == */* ]] || { printf '%s\n' "$1"; return 0; }
+    rest=/${dir##*/}$rest
+    dir=${dir%/*}
+  done
+  real=${real%/}$rest
+  printf '%s\n' "${real:-/}"
+}
+
+parse_args() {
+  local real
+  while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+    case "$1" in
+      --repo) repo_arg=$2 ;;
+      --days)
+        # At most 9 digits: a longer value can wrap negative in shell arithmetic.
+        case "$2" in *[!0-9]* | ??????????*) usage ;; esac
+        days=$((10#$2))
+        ;;
+      --conductor | --in-use | --active)
+        # Resolved first: within() walks up the path as it is spelled.
+        real="$(resolved "$2")"
+        case "$real" in /*) ;; *) usage ;; esac
+        case "$1" in
+          --conductor) conductor_paths+=("$real") ;;
+          --in-use) in_use_paths+=("$real") ;;
+          --active) active_paths+=("$real") ;;
+        esac
+        ;;
+      *) usage ;;
+    esac
+    shift 2
+  done
+}
+
+check_tools() {
+  local version major minor
+  command -v jq >/dev/null 2>&1 || unsupported "jq is not installed"
+  version="$(git --version 2>/dev/null)" || unsupported "git is not installed"
+  version=${version#git version }
+  major=${version%%.*}
+  minor=${version#*.}
+  minor=${minor%%.*}
+  [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 38 ]; } \
+    || unsupported "needs git >= 2.38, found $version"
+}
+
+# True when the ref exists, false when it is absent; anything else ends the scan.
+# Why: reading it as absent would compare against another ref. git also exits 1,
+# silently, for a ref it cannot read, so absent needs no loose ref file and no
+# unsearchable directory above it. No ^{commit}: that exits 1 for a ref whose
+# commit is missing.
+has_ref() {
+  local rc=0 path="$common_dir/$1"
+  git -C "$repo" rev-parse --verify --quiet "$1" >/dev/null || rc=$?
+  [ "$rc" -ne 0 ] || return 0
+  if [ "$rc" -eq 1 ] && [ ! -f "$path" ] && [ ! -L "$path" ]; then
+    while [ "$path" != "$common_dir" ]; do
+      path=${path%/*}
+      [ ! -d "$path" ] || [ -x "$path" ] || cannot "cannot read $1"
+    done
+    return 1
+  fi
+  cannot "cannot read $1"
+}
+
+# Every branch ref directory must be readable. Why: git leaves out a branch under
+# one it cannot read, or answers from a stale packed ref, and that branch could
+# then be offered for removal with commits nobody compared.
+check_ref_dirs() {
+  local heads="$common_dir/refs/heads" dirs dir
+  [ -x "$common_dir/refs" ] || cannot "cannot read refs"
+  [ -d "$heads" ] || return 0
+  dirs="$(find -L "$heads" -type d 2>/dev/null)" || cannot "cannot read refs/heads"
+  while IFS= read -r dir; do
+    [ -r "$dir" ] && [ -x "$dir" ] || cannot "cannot read ${dir#"$common_dir"/}"
+  done <<<"$dirs" || cannot "cannot read refs/heads"
+}
+
+# Sets remote_heads (a JSON list of branch names), live_shas and remote_default
+# from what origin has now.
+live_remote() {
+  local out sha ref names=""
+  git -C "$repo" remote get-url origin >/dev/null 2>&1 \
+    || { warn "remote: there is no origin; no commit counts as pushed"; return 0; }
+  out="$(git -C "$repo" ls-remote --symref origin HEAD 'refs/heads/*' 2>/dev/null </dev/null)" \
+    || { warn "remote: cannot reach origin; no commit counts as pushed"; return 0; }
+  while IFS=$'\t' read -r sha ref; do
+    case "$ref" in
+      HEAD) [[ $sha != "ref: refs/heads/"* ]] || remote_default=${sha#ref: refs/heads/} ;;
+      refs/heads/*)
+        names+=${ref#refs/heads/}$'\n'
+        live_shas+=$sha$'\n'
+        ;;
+    esac
+  done <<<"$out" || cannot "cannot read the branches of origin"
+  remote_heads="$(printf '%s' "$names" | jq -Rnc '[inputs]')" || cannot "cannot read the branches of origin"
+}
+
+# fetch <refspec>...: from origin. The empty --refmap keeps the repo's configured
+# refspecs, which can name local branches, out of it.
+fetch() {
+  git -C "$repo" fetch --quiet --no-prune --no-tags --no-auto-maintenance --no-recurse-submodules \
+    --no-write-fetch-head --refmap= origin "$@" >/dev/null 2>&1 </dev/null
+}
+
+# Sets base and common_dir. base-branch and castor-config answer for the current
+# directory, so they run inside the scanned repo.
+resolve_base() {
+  local out name
+  base=""
+  common_dir="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)" \
+    || cannot "cannot find the git directory"
+  check_ref_dirs
+  if out="$(cd "$repo" && "$HERE/base-branch" 2>&1)"; then
+    base=${out##*$'\n'}
+  else
+    (cd "$repo" && "$HERE/castor-config" get base_branch >/dev/null 2>&1) \
+      || cannot "cannot read .claude/castor.yaml" "$out"
+    base=$remote_default
+    for name in main master; do
+      [ -z "$base" ] || break
+      ! has_ref "refs/heads/$name" || base=$name
+    done
+  fi
+  # base-branch's own advice names an option this script does not have.
+  [ -n "$base" ] \
+    || cannot "no base branch found; set base_branch in .claude/castor.yaml or set origin/HEAD"
+}
+
+# Fetches every head from origin, then sets live_excludes to the live heads held
+# locally.
+fetch_origin() {
+  # Read before the fetch: it rewrites a tracking ref it cannot read.
+  has_ref "refs/remotes/origin/$base" || :
+  [ "$remote_heads" = null ] || fetch '+refs/heads/*:refs/remotes/origin/*' \
+    || warn "remote: fetch failed; remote-tracking refs may be out of date"
+  # Only shas held locally: rev-list fails on a missing one. A commit on a head
+  # left out here counts as unsaved.
+  live_excludes="$(printf '%s' "$live_shas" \
+    | git -C "$repo" cat-file --batch-check='%(objectname) %(objecttype)' \
+    | awk '$2 == "commit" { print "^" $1 }')" || live_excludes=""
+}
+
+# Sets comparison to the ref of $base that branches are compared with.
+resolve_comparison() {
+  comparison="refs/remotes/origin/$base"
+  has_ref "$comparison" || comparison="refs/heads/$base"
+  has_ref "$comparison" || cannot "no ref for base branch '$base'"
+}
+
+# Sets stashes to one "<parents>\x1f<subject>" line each. git exits 0 and prints
+# nothing when it cannot read the stash log, so a stash ref with no entry ends
+# the scan.
+list_stashes() {
+  stashes=""
+  has_ref refs/stash || return 0
+  stashes="$(git -C "$repo" stash list --no-show-signature --format='%P%x1f%gs')" \
+    && [ -n "$stashes" ] || cannot "cannot list stashes"
+}
+
+# Sets cwds to the working directory of every process lsof can see.
+process_cwds() {
+  local out line dir
+  # LC_ALL=C makes lsof escape every non-ASCII byte whatever the caller's locale,
+  # and %b turns the path back. lsof can exit 1 and still list processes.
+  out="$(LC_ALL=C lsof -a -d cwd -F n 2>/dev/null | sed -n 's|^n/|/|p' | LC_ALL=C sort -u)" || true
+  if [ -n "$out" ]; then
+    while IFS= read -r line; do
+      printf -v dir '%b' "$line"
+      cwds+=("$dir")
+    done <<<"$out" || cwds=()
+  fi
+  [ "${#cwds[@]}" -gt 0 ] || warn "lsof: no working directories from lsof; running processes were not checked"
+}
+
+# gh_list <what> <limit> <jq filter> <gh args>...: sets the caller's listing. A
+# failed call or a full page is a warning, never a silent "none".
+gh_list() {
+  local what=$1 limit=$2 filter=$3 out count
+  shift 3
+  out="$(cd "$repo" && gh "$@" 2>/dev/null </dev/null)" \
+    && listing="$(printf '%s' "$out" \
+      | jq -cs "if (.[0] | type) == \"array\" then .[0] | map($filter) else error(\"no list\") end" 2>/dev/null)" \
+    || { listing='[]'; warn "gh: cannot list $what; they were not checked"; return 0; }
+  count="$(printf '%s' "$listing" | jq length)" || cannot "cannot count $what"
+  [ "$count" -lt "$limit" ] || warn "gh: the listing of $what reached its limit of $limit; some may be missing"
+}
+
+# Sets open_prs, closed_prs (one "number state head name" line each, \x1f between)
+# and gh_protected.
+github_facts() {
+  local listing
+  gh_list "open PRs" 1000 .headRefName pr list --state open --limit 1000 --json headRefName
+  open_prs=$listing
+  gh_list "closed PRs" 1000 '"\(.number)\u001f\(.state)\u001f\(.headRefOid)\u001f\(.headRefName)"' \
+    pr list --state closed --limit 1000 --json number,headRefName,headRefOid,state
+  closed_prs="$(printf '%s' "$listing" | jq -r '.[]')" || cannot "cannot read the closed PRs"
+  gh_list "protected branches" 100 .name api 'repos/{owner}/{repo}/branches?protected=true&per_page=100'
+  gh_protected=$listing
+}
+
+# One fetch for every closed PR head that is not held locally and is named like a
+# local branch or its upstream. It writes no ref.
+fetch_pr_heads() {
+  local number state head name names wanted=()
+  [ "$remote_heads" != null ] || return 0
+  names="$(printf '%s\n' "$refs" | awk -F '\037' '{ print $1; print $4 }')" \
+    || cannot "cannot list local branches"
+  while IFS=$'\x1f' read -r number state head name; do
+    [ -n "$name" ] || continue
+    case $'\n'"$names"$'\n' in *$'\n'"$name"$'\n'*) ;; *) continue ;; esac
+    git -C "$repo" cat-file -e "$head^{commit}" 2>/dev/null || wanted+=("refs/pull/$number/head")
+  done <<<"$closed_prs" || cannot "cannot read the closed PRs"
+  [ "${#wanted[@]}" -eq 0 ] || fetch "${wanted[@]}" \
+    || warn "remote: cannot fetch PR heads; some branches may be kept"
+}
+
+# Sets the caller's on_comparison, first_parent and unsaved for commit $1, and
+# adds a failed command to its failed list.
+compare_tip() {
+  # Matched in the shell: a here-string needs a temp file, and failing to write
+  # one returns the same 1 as "not found".
+  case $'\n'"$first_parent_line"$'\n' in
+    *$'\n'"$1"$'\n'*) first_parent=true ;;
+  esac
+  unsaved="$(git -C "$repo" rev-list --count "$comparison..$1" 2>/dev/null)" \
+    || { unsaved=0 failed="$failed rev-list"; return 0; }
+  [ "$unsaved" -ne 0 ] || on_comparison=true
+  # A second count: excluding live remote heads from the first would make a pushed,
+  # unmerged branch read as merged.
+  [ "$unsaved" -ne 0 ] && [ -n "$live_excludes" ] || return 0
+  unsaved="$(printf '%s\n' "$1" "^$comparison" "$live_excludes" \
+    | git -C "$repo" rev-list --count --stdin 2>/dev/null)" || { unsaved=0 failed="$failed rev-list"; }
+}
+
+# Sets attributes_on_disk: true only when every tracked .gitattributes is a file
+# that can be read. Why: check-attr reads a missing one from the index and
+# merge-tree does not, so a merge driver could drop a branch's change unseen.
+check_attribute_files() {
+  local list file
+  attributes_on_disk=false
+  # Filtered here: a pathspec changes meaning under GIT_LITERAL_PATHSPECS.
+  list="$(git -C "$repo" ls-files -z 2>/dev/null | nul_lines \
+    | LC_ALL=C awk '/(^|\/)\.gitattributes$/')" || return 0
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    file=$repo/$file
+    [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 0
+  done <<<"$list" || return 0
+  attributes_on_disk=true
+}
+
+# True when merging tip $1 into the comparison ref changes nothing although the
+# branch changed something: a squash merge. Any doubt is false.
+content_in_base() {
+  local fork tree
+  [ "$attributes_on_disk" = true ] || return 1
+  fork="$(git -C "$repo" merge-base --all "$comparison" "$1" 2>/dev/null)" || return 1
+  # merge-tree merges several bases first; paths relative to one may miss some.
+  case "$fork" in *$'\n'*) return 1 ;; esac
+  ! git -C "$repo" diff-tree --quiet "$fork" "$1" 2>/dev/null || return 1
+  # A merge driver can drop the branch's change and exit 0, so no path merge-tree
+  # may write it to can have one: the changed paths, and every path new on the
+  # comparison side, as merge-tree can pair a rename with any of those. --all,
+  # because a driver can be named "unspecified".
+  { git -C "$repo" diff-tree -r -z --name-only --no-renames "$fork" "$1" \
+    && git -C "$repo" diff-tree -r -z --name-only --no-renames --diff-filter=A "$fork" "$comparison"; } 2>/dev/null \
+    | git -C "$repo" check-attr -z --stdin --all 2>/dev/null | nul_lines \
+    | LC_ALL=C awk 'NR % 3 == 2 && $0 == "merge" { found = 1 } END { exit found }' || return 1
+  # merge.default would pick a driver for files with no attribute; no config file
+  # can define one named newline. Without rename detection, deleting a file the
+  # comparison side renamed merges cleanly. Directory rename detection would move
+  # an added file to a path the check above never saw.
+  tree="$(git -C "$repo" -c merge.default=$'\n' -c merge.renormalize=false -c merge.directoryRenames=false \
+    -c merge.renames=true -c merge.renameLimit=999999999 \
+    merge-tree --write-tree "$comparison" "$1" 2>/dev/null)" || return 1
+  [ "$tree" = "$(git -C "$repo" rev-parse --verify --quiet "$comparison^{tree}")" ]
+}
+
+# True when tip $1 is the PR head $2 or one of its commits. A tip on the
+# comparison ref is not one of them, and a head not held locally matches no other.
+pr_head_contains() {
+  local rc=0
+  [ "$1" != "$2" ] || return 0
+  [ "$on_comparison" = false ] && git -C "$repo" cat-file -e "$2^{commit}" 2>/dev/null || return 1
+  git -C "$repo" merge-base --is-ancestor "$1" "$2" 2>/dev/null || rc=$?
+  [ "$rc" -le 1 ] || failed="$failed rev-list"
+  return "$rc"
+}
+
+# Sets the caller's pr_merged and pr_closed for tip $3 from the PRs headed by
+# branch $1 or its upstream $2.
+pr_facts() {
+  local number state head name
+  while IFS=$'\x1f' read -r number state head name; do
+    [ -n "$name" ] && { [ "$name" = "$1" ] || [ "$name" = "$2" ]; } || continue
+    pr_head_contains "$3" "$head" || continue
+    case "$state" in MERGED) pr_merged=true ;; CLOSED) pr_closed=true ;; esac
+  done <<<"$closed_prs" || failed="$failed prs"
+}
+
+# Raises the caller's last_at to the date of commit $1.
+commit_date() {
+  local date
+  date="$(git -C "$repo" log -1 --no-show-signature --format=%ct "$1" -- 2>/dev/null)" \
+    || { failed="$failed commit-date"; return 0; }
+  [ "$date" -le "$last_at" ] || last_at=$date
+}
+
+# Reads the reflog of ref $2 in git directory $1: sets the caller's has_reflog and
+# first_at, and raises its last_at to the newest entry.
+reflog_dates() {
+  local file="$1/logs/$2" dates newest
+  # git prints nothing, and exits 0, for a reflog it cannot open.
+  [ -r "$file" ] || absent "$file" || failed="$failed reflog"
+  dates="$(GIT_DIR="$1" git -C "$repo" log --walk-reflogs --no-show-signature --date=unix \
+    --format=%gd "$2" -- 2>/dev/null)" || failed="$failed reflog"
+  [ -n "$dates" ] || return 0
+  has_reflog=true
+  # Each line reads <ref>@{<epoch>}, newest first. Split on "@{": a ref name can
+  # hold a brace, but never that pair.
+  first_at=${dates##*@\{}
+  first_at=${first_at%\}}
+  newest=${dates%%$'\n'*}
+  newest=${newest##*@\{}
+  newest=${newest%\}}
+  [ "$newest" -le "$last_at" ] || last_at=$newest
+}
+
+# Prints the tip $1, then its first-parent commits back to the comparison's
+# first-parent line.
+own_commits() {
+  {
+    printf '%s\n' "$first_parent_line" ""
+    git -C "$repo" rev-list --first-parent "$1" 2>/dev/null
+  } | awk '
+    !history { if ($0 == "") history = 1; else line[$0]; next }
+    seen++ && ($0 in line) { stopped = 1 }
+    !stopped'
+}
+
+# branch_facts <name> <sha> <upstream remote> <upstream>
+branch_facts() {
+  local on_comparison=false first_parent=false unsaved=0 own="" failed=""
+  local content=false pr_merged=false pr_closed=false
+  local has_reflog=false first_at=0 last_at=0
+  compare_tip "$2"
+  [ "$on_comparison" = true ] || ! content_in_base "$2" || content=true
+  pr_facts "$1" "$4" "$2"
+  commit_date "$2"
+  reflog_dates "$common_dir" "refs/heads/$1"
+  own="$(own_commits "$2")" || failed="$failed rev-list"
+  printf '%s' "$own" | jq -Rcn --arg name "$1" --arg sha "$2" --arg remote "$3" \
+    --arg upstream "$4" --arg failed "$failed" --argjson unsaved "$unsaved" \
+    --argjson on_comparison "$on_comparison" --argjson first_parent "$first_parent" \
+    --argjson content "$content" --argjson pr_merged "$pr_merged" --argjson pr_closed "$pr_closed" \
+    --argjson last_at "$last_at" --argjson has_reflog "$has_reflog" '
+    def optional: if . == "" then null else . end;
+    {branch: {$name, $sha, upstream: ($upstream | optional), upstream_remote: ($remote | optional),
+      $on_comparison, $first_parent, content_in_base: $content, $pr_merged, $pr_closed,
+      own_commits: [inputs], $unsaved, $last_at, $has_reflog,
+      check_failed: ($failed / " " - [""])}}'
+}
+
+# True when directory $1 is $2 or below it. -ef compares the directories, not
+# their spelling.
+within() {
+  local dir=$1
+  while [ -n "$dir" ]; do
+    [ "$dir" -ef "$2" ] && return 0
+    [[ $dir == */* ]] || break
+    dir=${dir%/*}
+  done
+  return 1
+}
+
+# True when $1, which does not exist, is certainly gone: the nearest thing above
+# it is a directory that can be read and searched.
+absent() {
+  local dir=$1
+  while [ ! -e "$dir" ] && [ ! -L "$dir" ]; do
+    dir=${dir%/*}
+    dir=${dir:-/}
+  done
+  [ "$dir" != "$1" ] && [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ]
+}
+
+# Prints the admin directory of the worktree at $1; fails unless exactly one
+# gitdir file names it.
+admin_dir() {
+  local file line found=""
+  for file in "$common_dir"/worktrees/*/gitdir; do
+    line=""
+    { IFS= read -r line <"$file"; } 2>/dev/null || [ -n "$line" ] || continue
+    [ "$line" = "$1/.git" ] || continue
+    [ -z "$found" ] || return 1
+    found=${file%/gitdir}
+  done
+  [ -n "$found" ] && printf '%s\n' "$found"
+}
+
+# Sets the caller's operation and operation_branch from the git directory $1.
+operation_state() {
+  local dir=$1 file head
+  [ -n "$dir" ] || return 0
+  [ -x "$dir" ] || failed="$failed operation"
+  if [ -d "$dir/rebase-merge" ] || [ -d "$dir/rebase-apply" ]; then
+    operation=rebase
+  elif [ -e "$dir/MERGE_HEAD" ]; then
+    operation=merge
+  elif [ -e "$dir/CHERRY_PICK_HEAD" ]; then
+    operation=cherry-pick
+  elif [ -e "$dir/REVERT_HEAD" ]; then
+    operation=revert
+  elif [ -e "$dir/BISECT_LOG" ]; then
+    operation=bisect
+  elif [ -d "$dir/sequencer" ]; then
+    operation=sequencer
+  fi
+  # HEAD is detached during a rebase or bisect, so only these name the branch.
+  for file in rebase-merge/head-name rebase-apply/head-name BISECT_START; do
+    [ -e "$dir/$file" ] || continue
+    head=""
+    { IFS= read -r head <"$dir/$file"; } 2>/dev/null || [ -n "$head" ] || failed="$failed operation"
+    if [ -n "$head" ] && [ "$head" != "detached HEAD" ]; then
+      operation_branch=${head#refs/heads/}
+      break
+    fi
+  done
+}
+
+# Prints the blob id that index mode $3 would record for what is at $2 in
+# worktree $1; nothing when its type or executable bit no longer fits the mode.
+disk_blob() {
+  local file="$1/$2" mode=100644
+  if [ -L "$file" ]; then
+    [ "$3" = 120000 ] || return 0
+    printf '%s' "$(readlink "$file")" | git -C "$1" hash-object --stdin
+  elif [ -f "$file" ]; then
+    [ ! -x "$file" ] || mode=100755
+    [ "$3" != "$mode" ] || git -C "$1" hash-object -- "$2"
+  fi
+}
+
+# A newline inside a name, once nul_lines has made records into lines. A line
+# holding it keeps the item. Why: a name with a newline must not read as two
+# harmless paths, or the unsaved work under it is missed.
+NEWLINE_MARK=$'\002'
+nul_lines() { LC_ALL=C tr '\n\0' '\002\n'; }
+
+# Adds "H <path>" to the caller's blocking for each file of worktree $1 that
+# status is told to skip and that differs from the index. $2: its index entries.
+hidden_edits() {
+  local entry file rest mode blob now
+  # [[:cntrl:]] follows the locale: UTF-8 ones also match characters such as the
+  # zero-width joiner, so the verdict would change with the caller's locale.
+  local LC_ALL=C
+  while IFS= read -r entry; do
+    # A lowercase tag is assume-unchanged, S is skip-worktree.
+    case "$entry" in [[:lower:]S]" "*) ;; *) continue ;; esac
+    file=${entry#*$'\t'}
+    rest=${entry#? }
+    mode=${rest%% *}
+    rest=${rest#* }
+    blob=${rest%% *}
+    case "$file" in
+      # A name git would quote, the newline mark included, is not compared.
+      *[\"\\[:cntrl:]]*) blocking+="H ${file//$NEWLINE_MARK/\\n}"$'\n' ;;
+      *)
+        if [ -e "$1/$file" ] || [ -L "$1/$file" ]; then
+          now="$(disk_blob "$1" "$file" "$mode")" || failed="$failed hash-object"
+          [ "$now" = "$blob" ] || blocking+="H $file"$'\n'
+        elif ! absent "$1/$file"; then
+          failed="$failed hidden-edits"
+        fi
+        ;;
+    esac
+  done <<<"$2" || failed="$failed ls-files"
+}
+
+# True when directory $1 (with a trailing slash) holds a project file.
+has_manifest() {
+  local name
+  for name in package.json Cargo.toml pyproject.toml pom.xml build.gradle; do
+    [ ! -f "$1$name" ] || return 0
+  done
+  return 1
+}
+
+# True when a directory on the way to $2, a path inside worktree $1, is
+# rebuildable; sets the caller's prefix to the path down to that directory.
+rebuildable() {
+  local rest=$2 parent="" name
+  while [[ $rest == */* ]]; do
+    name=${rest%%/*}
+    rest=${rest#*/}
+    prefix=$parent$name/
+    case "$name" in
+      node_modules | .venv | venv | __pycache__ | .pytest_cache | .ruff_cache | .mypy_cache | .next | .turbo)
+        return 0
+        ;;
+      # A build folder counts only at the root or beside a project file.
+      target | dist | build | coverage)
+        [ -n "$parent" ] && ! has_manifest "$1/$parent" || return 0
+        ;;
+    esac
+    parent=$prefix
+  done
+  return 1
+}
+
+# True when removing worktree $1 cannot lose its ignored file $2: it is a
+# symlink, or the main checkout holds the same bytes in a file of its own.
+saved_elsewhere() {
+  local file="$1/$2" copy="$main_path/$2"
+  [ ! -L "$file" ] || return 0
+  # A file that merely has a build folder's name always blocks.
+  case "${2##*/}" in target | dist | build | coverage) return 1 ;; esac
+  [ -n "$main_path" ] && [ -f "$file" ] && [ -f "$copy" ] && [ ! -L "$copy" ] \
+    && [ ! "$file" -ef "$copy" ] && cmp -s -- "$file" "$copy"
+}
+
+# Adds "I <path>" to the caller's blocking for each ignored file of worktree $1
+# that exists only there.
+ignored_files() {
+  local list file skip=/ prefix
+  # git exits 0 when it cannot open an ignored folder and only warns, so stderr is
+  # merged in: a warning ends in a newline, so it fails the check too.
+  list="$(LC_ALL=C git -C "$1" ls-files -z --others --ignored --exclude-standard 2>&1 | nul_lines)" \
+    || { failed="$failed ignored"; return 0; }
+  # skip is the rebuildable folder being passed over: no work per file below it.
+  while IFS= read -r file; do
+    case "$file" in
+      *"$NEWLINE_MARK"*) failed="$failed ignored" ;;
+      "" | "$skip"* | .context/tmp/*) ;;
+      .context/*) blocking+="I $file"$'\n' ;;
+      .DS_Store | */.DS_Store) ;;
+      *)
+        if rebuildable "$1" "$file"; then
+          skip=$prefix
+        elif ! saved_elsewhere "$1" "$file"; then
+          blocking+="I $file"$'\n'
+        fi
+        ;;
+    esac
+  done <<<"$list" || failed="$failed ignored"
+}
+
+# Adds "N <path>" to the caller's blocking for each .git entry below the root of
+# worktree $1, outside rebuildable folders.
+nested_repos() {
+  local list entry prefix
+  list="$(cd "$1" && find . -name .git -prune -print0 2>/dev/null | nul_lines)" \
+    || { failed="$failed nested-repo"; return 0; }
+  while IFS= read -r entry; do
+    entry=${entry#./}
+    case "$entry" in
+      "" | .git) ;;
+      *"$NEWLINE_MARK"*) failed="$failed nested-repo" ;;
+      *) rebuildable "$1" "${entry%.git}" || blocking+="N $entry"$'\n' ;;
+    esac
+  done <<<"$list" || failed="$failed nested-repo"
+}
+
+# Adds "N <path>" to the caller's blocking for each submodule directory of
+# worktree $1 that holds files but no .git. Why: neither status nor nested_repos
+# sees them. $2 holds the index entries, as for hidden_edits.
+uninitialized_submodules() {
+  local entry dir inside
+  while IFS= read -r entry; do
+    case "$entry" in
+      *"$NEWLINE_MARK"*) failed="$failed submodules" ;;
+      ?" 160000 "*)
+        dir="$1/${entry#*$'\t'}"
+        if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+          absent "$dir" || failed="$failed submodules"
+        elif [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -e "$dir/.git" ]; then
+          # -q: a name made of newlines must not read as empty.
+          inside="$(ls -Aq "$dir" 2>/dev/null)" || failed="$failed submodules"
+          [ -z "$inside" ] || blocking+="N ${entry#*$'\t'}"$'\n'
+        fi
+        ;;
+    esac
+  done <<<"$2" || failed="$failed submodules"
+}
+
+# Adds to the caller's blocking and failed what only the admin directory $1 of a
+# linked worktree holds, and removal destroys: submodule git data, and refs of
+# its own.
+admin_only_data() {
+  local list
+  [ "$main" = false ] && [ -n "$1" ] || return 0
+  if [ -e "$1/modules" ]; then
+    list="$(ls -Aq "$1/modules" 2>/dev/null)" || failed="$failed modules"
+    [ -z "$list" ] || blocking+="N modules in the git admin directory"$'\n'
+  fi
+  # git skips a ref folder it cannot open without a word, so find tries it first.
+  [ ! -e "$1/refs" ] || find "$1/refs" >/dev/null 2>&1 || failed="$failed worktree-refs"
+  list="$(GIT_DIR="$1" git -C "$repo" for-each-ref --count=1 --format='%(refname)' refs/worktree 2>&1)" \
+    || failed="$failed worktree-refs"
+  case "$list" in
+    "") ;;
+    refs/worktree/*) blocking+="R $list"$'\n' ;;
+    *) failed="$failed worktree-refs" ;;
+  esac
+}
+
+# True when one of the paths after $1 is at or below directory $1.
+any_within() {
+  local top=$1 dir
+  shift
+  for dir in "$@"; do
+    ! within "$dir" "$top" || return 0
+  done
+  return 1
+}
+
+# True when Conductor manages the worktree at $1, so it has to be archived there.
+# The names are compared too: -ef matches nothing once the directory is gone.
+conductor_managed() {
+  local named
+  [[ $1 != */conductor/workspaces/* ]] || return 0
+  for named in ${conductor_paths[@]+"${conductor_paths[@]}"}; do
+    [ "$1" != "$named" ] && [ ! "$1" -ef "$named" ] || return 0
+  done
+  return 1
+}
+
+# Sets the caller's in_use (a process or an --in-use path) and active (an --active
+# path) for worktree $1.
+find_users() {
+  # The + form: bash 3.2 with set -u rejects "${empty[@]}".
+  if any_within "$1" ${cwds[@]+"${cwds[@]}"} ${in_use_paths[@]+"${in_use_paths[@]}"}; then
+    in_use=true
+  fi
+  if any_within "$1" ${active_paths[@]+"${active_paths[@]}"}; then
+    active=true
+  fi
+}
+
+# Sets worktree_facts' locals for a worktree whose directory is there.
+present_facts() {
+  local real top status index
+  real="$(cd "$path" 2>/dev/null && pwd -P)" || real=$path
+  if [ "$real" = "$repo" ] || within "$caller" "$path"; then
+    current=true
+  fi
+  # Without its .git file a nested worktree answers for the repo around it, so
+  # the top level must be the worktree itself before its status counts.
+  top="$(git -C "$path" rev-parse --show-toplevel 2>/dev/null)" || top=""
+  # git status exits 0 when it cannot open a directory and only warns, so stderr
+  # is read too and any output keeps the item. LC_ALL=C keeps the prefix English.
+  # The report's status_check (stale-verdict.jq) repeats this test; change both.
+  if [ "$top" != "$real" ] \
+    || ! status="$(LC_ALL=C git -C "$path" status --porcelain --untracked-files=all \
+      --ignore-submodules=none 2>&1)"; then
+    failed="status"
+  elif [ -n "$status" ]; then
+    case $'\n'"$status" in
+      *$'\n'"warning: "* | *$'\n'"error: "*) failed="status" ;;
+      *) dirty=true ;;
+    esac
+  fi
+  if [ "$top" = "$real" ]; then
+    git_dir="$(git -C "$path" rev-parse --path-format=absolute --git-dir)" || failed="$failed git-dir"
+    # One read of the index, cut to the entries the two checks below act on.
+    index="$(git -C "$path" ls-files -v --stage -z | nul_lines \
+      | LC_ALL=C awk -v mark="$NEWLINE_MARK" '/^([a-zS] |. 160000 )/ || index($0, mark)')" \
+      || failed="$failed ls-files"
+    hidden_edits "$path" "$index"
+    # The main checkout is never removed, and is what the others are compared to.
+    [ "$main" = true ] || { ignored_files "$path"; uninitialized_submodules "$path" "$index"; }
+  else
+    # git would answer for the repo around it; the admin entry still has its state.
+    git_dir="$(admin_dir "$path")" || failed="$failed admin-dir"
+  fi
+  operation_state "$git_dir"
+  admin_only_data "$git_dir"
+  nested_repos "$path"
+  find_users "$path"
+}
+
+# Sets worktree_facts' locals from the admin directory, for a worktree whose
+# directory is gone or cannot be checked.
+gone_facts() {
+  local rc=0
+  git_dir="$(admin_dir "$path")" || { failed="$failed admin-dir"; return 0; }
+  operation_state "$git_dir"
+  admin_only_data "$git_dir"
+  [ "$missing" = true ] || return 0
+  # Staged work lives in the admin directory, and `git worktree repair` gets it back.
+  GIT_DIR="$git_dir" git -C "$repo" diff-index --cached --quiet --ignore-submodules=none HEAD \
+    2>/dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    1) dirty=true ;;
+    *) failed="$failed diff-index" ;;
+  esac
+}
+
+# worktree_facts <path> <sha> <branch or empty> <locked> <main>
+worktree_facts() {
+  local path=$1 sha=$2 branch=$3 main=$5
+  local missing=false current=false dirty=false in_use=false operation="" operation_branch=""
+  local unsaved=null on_comparison=null first_parent=null failed="" blocking=""
+  local git_dir="" active=false has_reflog=false first_at=0 last_at=0 created_at=0 conductor=false
+  ! conductor_managed "$path" || conductor=true
+  if [ -d "$path" ]; then
+    present_facts
+  else
+    # Only a directory that is certainly gone is an orphan, offered for removal.
+    if absent "$path"; then missing=true; else failed="directory"; fi
+    gone_facts
+  fi
+  if [ -z "$branch" ]; then
+    unsaved=0 on_comparison=false first_parent=false
+    compare_tip "$sha"
+    commit_date "$sha"
+  fi
+  [ -z "$git_dir" ] || reflog_dates "$git_dir" HEAD
+  if [ "$main" = false ] && [ "$missing" = false ]; then
+    # The first reflog entry, else the age of the file written when it was added.
+    created_at=$first_at
+    [ "$created_at" -ne 0 ] \
+      || created_at="$(stat -c %Y "$git_dir/gitdir" 2>/dev/null || stat -f %m "$git_dir/gitdir" 2>/dev/null)" \
+      || { created_at=0 failed="$failed worktree-age"; }
+  fi
+  # The blocking paths go on stdin: there can be too many for an argument list.
+  printf '%s' "$blocking" | jq -Rcn --arg path "$path" --arg sha "$sha" --arg branch "$branch" \
+    --arg failed "$failed" --arg operation "$operation" --arg operation_branch "$operation_branch" \
+    --argjson locked "$4" --argjson main "$main" --argjson missing "$missing" \
+    --argjson current "$current" --argjson dirty "$dirty" --argjson in_use "$in_use" \
+    --argjson unsaved "$unsaved" --argjson on_comparison "$on_comparison" \
+    --argjson first_parent "$first_parent" --argjson active "$active" --argjson created_at "$created_at" \
+    --argjson last_at "$last_at" --argjson has_reflog "$has_reflog" --argjson conductor "$conductor" '
+    def optional: if . == "" then null else . end;
+    [inputs | select(. != "")] as $blocking
+    | def of($tag): [$blocking[] | select(startswith($tag)) | .[2:]];
+    {worktree: {$path, $sha, branch: ($branch | optional), $main, $current, $locked, $missing,
+      $dirty, hidden_edits: of("H "), ignored: of("I "), nested_repos: of("N "), worktree_refs: of("R "),
+      operation: ($operation | optional), operation_branch: ($operation_branch | optional),
+      $in_use, $active, $conductor, $unsaved, $on_comparison, $first_parent,
+      $created_at, $last_at, $has_reflog, check_failed: ($failed / " " - [""])}}'
+}
+
+branch_stream() {
+  local name sha remote upstream
+  while IFS=$'\x1f' read -r name sha remote upstream; do
+    [ -n "$name" ] || continue
+    branch_facts "$name" "$sha" "$remote" "$upstream" || return 1
+  done <<<"$refs"
+}
+
+# The first record is the main checkout. A bare entry (no HEAD) is skipped.
+worktree_stream() {
+  local line path="" sha="" branch="" locked=false main=true
+  git -C "$repo" worktree list --porcelain -z | while IFS= read -r -d '' line; do
+    case "$line" in
+      "worktree "*) path=${line#worktree } ;;
+      "HEAD "*) sha=${line#HEAD } ;;
+      "branch refs/heads/"*) branch=${line#branch refs/heads/} ;;
+      locked | "locked "*) locked=true ;;
+      "")
+        if [ -n "$sha" ]; then
+          [ "$main" = false ] || main_path=$path
+          worktree_facts "$path" "$sha" "$branch" "$locked" "$main" || exit 1
+        fi
+        path="" sha="" branch="" locked=false main=false
+        ;;
+    esac
+  done
+}
+
+# Joins the streamed items into the facts document stale-verdict.jq reads.
+facts_json() {
+  # The two lists a large repo makes long are read as files. Why: Linux caps one
+  # argument at 128 KB.
+  jq -n --arg repo "$repo" --arg base "$base" --argjson days "$days" --arg origin_head "$origin_head" \
+    --arg warnings "$warnings" --arg stashes "$stashes" --argjson protected "$gh_protected" \
+    --slurpfile remote_heads <(printf '%s' "$remote_heads") \
+    --slurpfile open <(printf '%s' "$open_prs") '
+    [inputs] as $items
+    | {$repo, $base, $days, now: (now | floor), remote_heads: $remote_heads[0], prs: {open: $open[0]},
+       warnings: ($warnings / "\n" - [""]),
+       protected: (([$origin_head] - [""]) + $protected),
+       stashes: [$stashes / "\n" | .[] | select(. != "") | split("\u001f")
+         | {base_sha: (.[0] / " " | .[0]), message: (.[1:] | join("\u001f"))}],
+       branches: [$items[].branch | values], worktrees: [$items[].worktree | values]}'
+}
+
+main() {
+  local report origin_head rc=0
+  parse_args "$@"
+  check_tools
+
+  caller="$(pwd -P)" || cannot "cannot read the current directory"
+  repo="$(git -C "${repo_arg:-.}" rev-parse --show-toplevel 2>/dev/null)" \
+    || cannot "not a git work tree: ${repo_arg:-$PWD}"
+  # BatchMode: ssh asks for a passphrase on the terminal, not through git.
+  GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-$(git -C "$repo" config core.sshCommand || echo "${GIT_SSH:-ssh}")}"
+  export GIT_SSH_COMMAND="$GIT_SSH_COMMAND -o BatchMode=yes"
+
+  live_remote
+  resolve_base
+  fetch_origin
+  resolve_comparison
+  origin_head="$(git -C "$repo" symbolic-ref --quiet refs/remotes/origin/HEAD)" || rc=$?
+  # 1 means unset. Any other failure leaves a protected branch unknown.
+  [ "$rc" -le 1 ] || cannot "cannot read origin/HEAD"
+  origin_head=${origin_head#refs/remotes/origin/}
+
+  first_parent_line="$(git -C "$repo" rev-list --first-parent "$comparison")" \
+    || cannot "cannot list the history of $comparison"
+  list_stashes
+  check_attribute_files
+  [ "$attributes_on_disk" = true ] \
+    || warn "git: cannot confirm every tracked .gitattributes is on disk; squash merges were not checked"
+  # "refs/heads/" is stripped here, once. An upstream that is not a branch keeps
+  # its refs/ prefix, which stale-verdict.jq tests.
+  refs="$(git -C "$repo" for-each-ref \
+    --format='%(refname)%1f%(objectname)%1f%(upstream:remotename)%1f%(upstream:remoteref)' refs/heads \
+    | LC_ALL=C awk 'BEGIN { FS = OFS = "\037" }
+        { sub(/^refs\/heads\//, "", $1); sub(/^refs\/heads\//, "", $4); print }')" \
+    || cannot "cannot list local branches"
+  # A second listing, for stderr only: git leaves out a branch it cannot read and
+  # only warns. Names only, so a ref whose commit is missing does not end it.
+  ref_warnings="$(LC_ALL=C git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>&1 >/dev/null \
+    | LC_ALL=C sed 's/^./git: &/')" || cannot "cannot list local branches"
+  warn "$ref_warnings"
+  github_facts
+  fetch_pr_heads
+  process_cwds
+
+  report="$({ branch_stream && worktree_stream; } | facts_json | jq -f "$HERE/stale-verdict.jq")" \
+    || cannot "could not scan $repo"
+  printf '%s\n' "$report"
+}
+
+main "$@"

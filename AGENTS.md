@@ -22,6 +22,10 @@ Specs and plans go to `docs/castor/`, not upstream's `docs/superpowers/`. Each s
 
 Edit an upstream file only when castor must behave differently, and keep the edit minimal. Why: each edit is a future merge conflict.
 
+## Stale scan and the cleanup skills
+
+`shared/stale-scan` takes over the local classification in `git-worktree-cleanup` and `git-branch-cleanup` when either is next edited; move that skill onto it then. Remote-branch handling stays in the skill. Why: rewriting two shipped skills is a separate change, and two copies of the rules already differ.
+
 ## Pulling upstream
 
 ```bash
@@ -73,6 +77,7 @@ bash tests/castor/test-contract.sh
 bash tests/castor/test-base-branch.sh
 bash tests/castor/test-ledger-append.sh
 bash tests/castor/test-history-dirs.sh
+bash tests/castor/test-stale-scan.sh
 ```
 
 `test-run-baseline-guard.sh` checks the run-root guard in `scripts/evals/run-baseline` and that a dirty `shared/` marks the run dirty. Why: the guard is the only thing stopping eval runs from loading the human's own `CLAUDE.md` again.
