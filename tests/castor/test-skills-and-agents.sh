@@ -30,14 +30,14 @@ AGENT_BYTES_MAX=16384
 # Agents allowed Write/Edit (WRITE_AGENTS) or Agent (ORCHESTRATORS); every other
 # agent must have neither. Why: a reviewer that can edit or spawn can change what
 # it judges.
-WRITE_AGENTS="test-writer code-writer agents-improver"
-ORCHESTRATORS="work-manager code-reviewer agents-improver"
+WRITE_AGENTS="test-writer code-writer agents-improver chore-runner"
+ORCHESTRATORS="work-manager code-reviewer agents-improver chore-runner"
 # Agents that must name their own convention file within the first 20 body
 # lines. Later slices append lld-reviewer, lld-writer and the rest.
 # Why: each agent reads .claude/castor/<agent>.md first (for example
 # `agents/lld-reviewer.md` `## Before reviewing`), so a repo can add per-agent
 # conventions without editing the plugin.
-CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver"
+CONVENTION_AGENTS="test-writer code-writer work-manager lld-reviewer lld-writer hld-writer agents-improver chore-runner"
 # Paths that must stay free of local paths and emails; absent paths are skipped.
 # Why: the repo is public.
 LEAK_PATHS="skills/implement-feature skills/spec-review skills/castor-init skills/worktree skills/code-review skills/pr-review skills/commit skills/share-pr skills/commit-and-share-pr skills/resolve-pr-comments skills/improve-agents agents shared docs/contract.md docs/migration.md tests/castor/fixtures"
@@ -825,6 +825,125 @@ else
   fail "share-pr does not run gh when writing the title or body fails"
 fi
 
+# --- background chores: the agent, the handoff doc, the skill pointer -----
+# docs/castor/specs/2026-12-28-background-chores-design.md. The feature is prose,
+# so no test runs it. Why: these checks are all that stops a later edit from
+# silently dropping a safety line.
+CHORE_AGENT="$AGENTS_DIR/chore-runner.md"
+CHORE_DOC="$REPO_ROOT/shared/background-chore.md"
+
+# Why: without `background: true` the chore blocks the main thread.
+if [ -f "$CHORE_AGENT" ] \
+    && frontmatter_of "$CHORE_AGENT" | grep -qE '^background:[ ]*true[ ]*$'; then
+  pass "agents/chore-runner.md frontmatter has background: true"
+else
+  fail "agents/chore-runner.md frontmatter has background: true"
+fi
+
+# WRITE_AGENTS accepts Write or Edit, so Edit is ruled out here. Why: the chore
+# writes message files and must never change a source file.
+chore_tools=""
+[ -f "$CHORE_AGENT" ] && chore_tools="$(fm_value "$(frontmatter_of "$CHORE_AGENT")" tools)"
+if [ -n "$chore_tools" ] \
+    && ! printf '%s' "$chore_tools" | grep -qE '(^|[^A-Za-z])Edit([^A-Za-z]|$)'; then
+  pass "agents/chore-runner.md tools does not include Edit"
+else
+  fail "agents/chore-runner.md tools does not include Edit (tools: ${chore_tools:-none})"
+fi
+
+# Why: nobody watches a background agent's calls, so a denial must end the chore.
+if [ -f "$CHORE_AGENT" ] \
+    && line_has_all "$CHORE_AGENT" 'denied, rejected or unanswered' 'BLOCKED' 'Why:'; then
+  pass "agents/chore-runner.md ends a denied permission as BLOCKED"
+else
+  fail "agents/chore-runner.md ends a denied permission as BLOCKED"
+fi
+
+# Why: without the frozen check the commit can hold content staged after dispatch.
+# `Frozen check` is a token because the retry check line holds the other four too, so
+# without it that line covers for a deleted frozen check.
+if [ -f "$CHORE_AGENT" ] \
+    && line_has_all "$CHORE_AGENT" 'Frozen check' 'git branch --show-current' \
+         'git rev-parse HEAD' 'git write-tree' 'Why:'; then
+  pass "agents/chore-runner.md has the frozen check of branch, HEAD and tree"
+else
+  fail "agents/chore-runner.md has the frozen check of branch, HEAD and tree"
+fi
+
+# Why: a source change made to get past a hook is one the user never saw.
+if [ -f "$CHORE_AGENT" ] \
+    && line_has_all "$CHORE_AGENT" 'Never edit a source file' 'Why:'; then
+  pass "agents/chore-runner.md says never to edit a source file"
+else
+  fail "agents/chore-runner.md says never to edit a source file"
+fi
+
+for heading in '## Before dispatch' '## Brief' '## While a chore runs' '## When it returns'; do
+  if [ -f "$CHORE_DOC" ] && grep -qxF "$heading" "$CHORE_DOC"; then
+    pass "shared/background-chore.md has the '$heading' heading"
+  else
+    fail "shared/background-chore.md has the '$heading' heading"
+  fi
+done
+
+# The hold rules. Why: the chore commits in the live worktree, so a stage, commit,
+# switch or file change by the main thread changes what the chore works on.
+if [ -f "$CHORE_DOC" ] \
+    && section_line_has_all "$CHORE_DOC" '## While a chore runs' \
+         'does not stage, commit or switch branches'; then
+  pass "shared/background-chore.md holds staging, commits and branch switches while a chore runs"
+else
+  fail "shared/background-chore.md holds staging, commits and branch switches while a chore runs"
+fi
+if [ -f "$CHORE_DOC" ] \
+    && section_line_has_all "$CHORE_DOC" '## While a chore runs' \
+         'does not change files in this worktree' 'Why:'; then
+  pass "shared/background-chore.md holds file changes in this worktree while a commit runs"
+else
+  fail "shared/background-chore.md holds file changes in this worktree while a commit runs"
+fi
+if [ -f "$CHORE_DOC" ] \
+    && section_line_has_all "$CHORE_DOC" '## While a chore runs' 'edit other worktrees'; then
+  pass "shared/background-chore.md leaves other worktrees editable"
+else
+  fail "shared/background-chore.md leaves other worktrees editable"
+fi
+
+# Why: the agent returns NEEDS_INPUT without `asked`, and checks the index against `tree`.
+# `asked: "` pins the template line; the prose below it also says `asked:`.
+for token in 'asked: "' 'tree='; do
+  if [ -f "$CHORE_DOC" ] && section_line_has_all "$CHORE_DOC" '## Brief' "$token"; then
+    pass "shared/background-chore.md ## Brief holds $token"
+  else
+    fail "shared/background-chore.md ## Brief holds $token"
+  fi
+done
+
+# The doc's stopgap for share-pr must be gone. Why: left in, it keeps share-pr in
+# the main thread although it has its own chore. The file test is needed because a
+# missing doc does not hold the sentence either.
+if [ -f "$CHORE_DOC" ] && ! grep -qF 'runs in the current thread until' "$CHORE_DOC"; then
+  pass "shared/background-chore.md no longer runs share-pr in the current thread"
+else
+  fail "shared/background-chore.md no longer runs share-pr in the current thread"
+fi
+
+# Each pointer must sit above its skill's steps. Why: a model that reaches the steps
+# first runs them in the main thread. The heading is required, so a renamed heading
+# cannot turn this into a whole-file search.
+for pair in 'commit:## Steps' 'share-pr:## 1. Preconditions'; do
+  name="${pair%%:*}"
+  heading="${pair#*:}"
+  skill_md="$REPO_ROOT/skills/$name/SKILL.md"
+  if [ -f "$skill_md" ] && grep -qxF "$heading" "$skill_md" \
+      && line_has_all <(awk -v heading="$heading" '$0 == heading { exit } { print }' "$skill_md") \
+           'shared/background-chore.md' 'castor:chore-runner'; then
+    pass "skills/$name points to shared/background-chore.md and castor:chore-runner above $heading"
+  else
+    fail "skills/$name points to shared/background-chore.md and castor:chore-runner above $heading"
+  fi
+done
+
 # --- skill snippets run the same in bash and zsh ----------------------------
 # A skill's snippet runs in the user's own shell. Why: zsh ties `path` to PATH,
 # so `w=${path:-.}` gave git every PATH entry as its folder, and `path=...`
@@ -973,6 +1092,44 @@ if [ -f "$FIXTURE" ]; then
   leak_check "no /Users/, /home/ or email address in the bad-plan fixture" "$FIXTURE"
 else
   fail "tests/castor/fixtures/bad-plan.md exists"
+fi
+
+# --- the commit path runs no repo checks ------------------------------------
+# Castor orchestrates; the repo's git hooks decide what runs and when. Why: a check
+# step that creeps back runs the repo's checks twice, or when the repo did not ask.
+commit_path="skills/commit/SKILL.md agents/chore-runner.md shared/background-chore.md \
+skills/commit-and-share-pr/SKILL.md skills/castor-init/SKILL.md skills/improve-agents/SKILL.md"
+# A leading hyphen is excluded: `--no-verify` and `rev-parse --verify` are git flags.
+if hits="$(cd "$REPO_ROOT" && grep -niE '(^|[^-A-Za-z])verify([^A-Za-z]|$)' $commit_path)"; then
+  fail "the commit path has no verify step or key"
+  printf '%s\n' "$hits" | cut -c1-120 | sed 's/^/      /'
+else
+  pass "the commit path has no verify step or key"
+fi
+# Why: without this line a CLAUDE.md command block or verification-before-completion
+# pulls the model back to running checks before it commits.
+if line_has_all "$COMMIT_SKILL" 'Run no test, lint or type-check command of your own' \
+     'git hooks' 'Why:'; then
+  pass "commit leaves tests, lint and type checks to git hooks"
+else
+  fail "commit leaves tests, lint and type checks to git hooks"
+fi
+
+# Why: the same for merge and PR. A suite run before the menu or after the merge is
+# a gate the repo did not choose.
+FINISH_SKILL="$REPO_ROOT/skills/finishing-a-development-branch/SKILL.md"
+if hits="$(grep -niE 'full test suite|run the suite|verify tests|tests (pass|fail)|<test command>' "$FINISH_SKILL")"; then
+  fail "finishing-a-development-branch gates nothing on a test run"
+  printf '%s\n' "$hits" | cut -c1-120 | sed 's/^/      /'
+else
+  pass "finishing-a-development-branch gates nothing on a test run"
+fi
+# Why: commit and share-pr run no checks, so this skill must not ask for them there.
+if hits="$(grep -niE 'commit|push|PR creation|creating PRs' "$REPO_ROOT/skills/verification-before-completion/SKILL.md")"; then
+  fail "verification-before-completion does not claim the commit or PR path"
+  printf '%s\n' "$hits" | cut -c1-120 | sed 's/^/      /'
+else
+  pass "verification-before-completion does not claim the commit or PR path"
 fi
 
 echo

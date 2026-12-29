@@ -11,6 +11,10 @@ Prefer this skill when the work is done and the human wants a PR. `finishing-a-d
 
 **Not done until `gh pr create` or `gh pr edit` has run and succeeded.** If `gh` fails, report its error and stop. Why: the source skill found that writing the design text has zero effect on the PR by itself.
 
+## Run it in the background
+
+In the main thread, read `${CLAUDE_PLUGIN_ROOT}/shared/background-chore.md` and follow it instead of the steps below. Run the steps here when this thread is `castor:chore-runner`, there is no `Agent` tool, or the user asks for it here. Why: the main thread should spend only a few lines on a chore.
+
 ## 1. Preconditions
 
 Run in parallel:
